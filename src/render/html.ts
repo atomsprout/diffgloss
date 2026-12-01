@@ -31,63 +31,63 @@ export function renderHtmlReport(
   const isLiveServer = Boolean(options.liveServer);
 
   return `<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>${title} — Diffgloss</title>
   <style>
     :root {
-      --bg: #0f0f10;
-      --bg-elev: #18181b;
-      --bg-card: #141416;
-      --border: #2c2c31;
-      --text: #f4f4f5;
-      --muted: #a1a1aa;
-      --accent: #d97706;
-      --accent-soft: rgba(217, 119, 6, 0.16);
-      --green: #22c55e;
-      --green-bg: rgba(34, 197, 94, 0.14);
-      --amber: #f59e0b;
-      --amber-bg: rgba(245, 158, 11, 0.16);
-      --red: #ef4444;
-      --red-bg: rgba(239, 68, 68, 0.15);
-      --purple: #14b8a6;
-      --purple-bg: rgba(20, 184, 166, 0.14);
-      --slate: #a8a29e;
-      --slate-bg: rgba(168, 162, 158, 0.14);
-      --diff-add-bg: rgba(34, 197, 94, 0.14);
-      --diff-add-num: rgba(34, 197, 94, 0.22);
-      --diff-del-bg: rgba(239, 68, 68, 0.16);
-      --diff-del-num: rgba(239, 68, 68, 0.24);
-      --diff-hl-bg: rgba(245, 158, 11, 0.24);
+      --bg: #171412;
+      --bg-elev: #221e1b;
+      --bg-card: #1d1917;
+      --border: #332c27;
+      --text: #faf6f0;
+      --muted: #b8aba0;
+      --accent: #fb923c;
+      --accent-soft: rgba(251, 146, 60, 0.16);
+      --green: #4ade80;
+      --green-bg: rgba(74, 222, 128, 0.14);
+      --amber: #fbbf24;
+      --amber-bg: rgba(251, 191, 36, 0.16);
+      --red: #fb7185;
+      --red-bg: rgba(251, 113, 133, 0.15);
+      --purple: #38bdf8;
+      --purple-bg: rgba(56, 189, 248, 0.14);
+      --slate: #c2b5a8;
+      --slate-bg: rgba(194, 181, 168, 0.14);
+      --diff-add-bg: rgba(74, 222, 128, 0.13);
+      --diff-add-num: rgba(74, 222, 128, 0.22);
+      --diff-del-bg: rgba(251, 113, 133, 0.15);
+      --diff-del-num: rgba(251, 113, 133, 0.24);
+      --diff-hl-bg: rgba(251, 191, 36, 0.24);
       --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
       --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     }
     [data-theme="light"] {
-      --bg: #faf8f4;
+      --bg: #fffdf8;
       --bg-elev: #ffffff;
-      --bg-card: #f5f2eb;
-      --border: #e5dfd3;
-      --text: #1c1917;
-      --muted: #57534e;
-      --accent: #c2410c;
-      --accent-soft: rgba(194, 65, 12, 0.12);
-      --green: #15803d;
-      --green-bg: rgba(21, 128, 61, 0.11);
-      --amber: #b45309;
-      --amber-bg: rgba(180, 83, 9, 0.13);
-      --red: #b91c1c;
-      --red-bg: rgba(185, 28, 28, 0.1);
-      --purple: #0f766e;
-      --purple-bg: rgba(15, 118, 110, 0.11);
-      --slate: #57534e;
-      --slate-bg: rgba(87, 83, 78, 0.1);
-      --diff-add-bg: #dcfce7;
-      --diff-add-num: #bbf7d0;
-      --diff-del-bg: #fee2e2;
-      --diff-del-num: #fecaca;
-      --diff-hl-bg: rgba(217, 119, 6, 0.2);
+      --bg-card: #fff9f0;
+      --border: #f0e4d4;
+      --text: #29211b;
+      --muted: #6b5d52;
+      --accent: #f97316;
+      --accent-soft: rgba(249, 115, 22, 0.12);
+      --green: #16a34a;
+      --green-bg: rgba(34, 197, 94, 0.11);
+      --amber: #d97706;
+      --amber-bg: rgba(245, 158, 11, 0.14);
+      --red: #e11d48;
+      --red-bg: rgba(244, 63, 94, 0.1);
+      --purple: #0284c7;
+      --purple-bg: rgba(14, 165, 233, 0.11);
+      --slate: #786a5e;
+      --slate-bg: rgba(120, 106, 94, 0.1);
+      --diff-add-bg: #f0fdf4;
+      --diff-add-num: #dcfce7;
+      --diff-del-bg: #fff1f2;
+      --diff-del-num: #ffe4e6;
+      --diff-hl-bg: rgba(251, 191, 36, 0.24);
     }
     * { box-sizing: border-box; }
     body {
@@ -1398,9 +1398,22 @@ export function renderHtmlReport(
         a.click();
       });
 
-      document.getElementById("theme-toggle").addEventListener("click", () => {
+      const themeToggleBtn = document.getElementById("theme-toggle");
+      function applyUiTheme(t) {
+        document.documentElement.setAttribute("data-theme", t);
+        if (themeToggleBtn) themeToggleBtn.textContent = t === "light" ? "☾ Dark" : "☀ Light";
+      }
+      try {
+        const savedTheme = localStorage.getItem("diffgloss.ui.theme");
+        applyUiTheme(savedTheme === "dark" ? "dark" : "light");
+      } catch {
+        applyUiTheme("light");
+      }
+      themeToggleBtn.addEventListener("click", () => {
         const cur = document.documentElement.getAttribute("data-theme");
-        document.documentElement.setAttribute("data-theme", cur === "light" ? "dark" : "light");
+        const next = cur === "light" ? "dark" : "light";
+        applyUiTheme(next);
+        try { localStorage.setItem("diffgloss.ui.theme", next); } catch {}
       });
 
       // --- Repo & Commit Picker Modal ---

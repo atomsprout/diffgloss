@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="https://atomsprout.com/diffgloss/"><img src="https://img.shields.io/badge/website-atomsprout.com%2Fdiffgloss-d97706.svg" alt="GitHub Pages" /></a>
-  <a href="https://github.com/atomsprout/diffgloss/releases/tag/v0.3.1"><img src="https://img.shields.io/badge/desktop-macOS%20%26%20Windows%20v0.3.1-c2410c.svg" alt="Desktop v0.3.1" /></a>
+  <a href="https://github.com/atomsprout/diffgloss/releases/tag/v0.3.2"><img src="https://img.shields.io/badge/desktop-macOS%20%26%20Windows%20v0.3.2-c2410c.svg" alt="Desktop v0.3.2" /></a>
   <a href="https://github.com/atomsprout/diffgloss/actions/workflows/ci.yml"><img src="https://github.com/atomsprout/diffgloss/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/license-Apache--2.0-15803d.svg" alt="License: Apache-2.0" />
   <img src="https://img.shields.io/badge/runtime-Node%2020%2B%20%7C%20Bun%201.2%2B-0f766e.svg" alt="Runtime: Node 20+ | Bun 1.2+" />
@@ -17,16 +17,16 @@
 <p align="center">
   <strong><a href="https://atomsprout.com/diffgloss/">✦ Explore the Interactive 3D Site &amp; Live Demo ↗</a></strong>
   &nbsp;·&nbsp;
-  <strong><a href="https://github.com/atomsprout/diffgloss/releases/tag/v0.3.1">⬇ Download Native Desktop App (macOS / Windows)</a></strong>
+  <strong><a href="https://github.com/atomsprout/diffgloss/releases/tag/v0.3.2">⬇ Download Native Desktop App (macOS / Windows)</a></strong>
   &nbsp;·&nbsp;
   <strong>English</strong> | <a href="./README.zh-CN.md">简体中文</a>
 </p>
 
-| Platform | Native Installer (v0.3.1 · Zero Dependencies) |
+| Platform | Native Installer (v0.3.2 · Zero Dependencies) |
 |---|---|
-| **macOS Apple Silicon (M1–M4)** | [`Diffgloss_0.3.1_aarch64.dmg`](https://github.com/atomsprout/diffgloss/releases/download/v0.3.1/Diffgloss_0.3.1_aarch64.dmg) |
-| **macOS Intel (x86_64)** | [`Diffgloss_0.3.1_x64.dmg`](https://github.com/atomsprout/diffgloss/releases/download/v0.3.1/Diffgloss_0.3.1_x64.dmg) |
-| **Windows x64** | [`Diffgloss_0.3.1_x64-setup.exe`](https://github.com/atomsprout/diffgloss/releases/download/v0.3.1/Diffgloss_0.3.1_x64-setup.exe) · [`Diffgloss_0.3.1_x64_en-US.msi`](https://github.com/atomsprout/diffgloss/releases/download/v0.3.1/Diffgloss_0.3.1_x64_en-US.msi) |
+| **macOS Apple Silicon (M1–M4)** | [`Diffgloss_0.3.2_aarch64.dmg`](https://github.com/atomsprout/diffgloss/releases/download/v0.3.2/Diffgloss_0.3.2_aarch64.dmg) |
+| **macOS Intel (x86_64)** | [`Diffgloss_0.3.2_x64.dmg`](https://github.com/atomsprout/diffgloss/releases/download/v0.3.2/Diffgloss_0.3.2_x64.dmg) |
+| **Windows x64** | [`Diffgloss_0.3.2_x64-setup.exe`](https://github.com/atomsprout/diffgloss/releases/download/v0.3.2/Diffgloss_0.3.2_x64-setup.exe) · [`Diffgloss_0.3.2_x64_en-US.msi`](https://github.com/atomsprout/diffgloss/releases/download/v0.3.2/Diffgloss_0.3.2_x64_en-US.msi) |
 
 ---
 

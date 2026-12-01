@@ -67,8 +67,8 @@ describe("AuthorAdapter CLI Resolution & Desktop Environment", () => {
     expect(html).toContain("/^event:\\s*(.+)$/m");
     expect(html).toContain("/^data:\\s*(.+)$/m");
     expect(html).toContain("lOmitted");
-    expect(html).toContain("#0f0f10");
-    expect(html).toContain("#faf8f4");
+    expect(html).toContain("#171412");
+    expect(html).toContain("#fffdf8");
   });
 });
 
