@@ -1,5 +1,5 @@
 import type { CostSummary } from "../schema/types.ts";
-import type { LLMUsage, ModelPricePerMillion } from "./types.ts";
+import type { LLMResponse, LLMUsage, ModelPricePerMillion } from "./types.ts";
 
 const DEFAULT_PRICE: ModelPricePerMillion = {
   input: 3.0,
@@ -73,6 +73,7 @@ export class BudgetTracker {
   private outputTokens = 0;
   private cachedInputTokens = 0;
   private spentUsd = 0;
+  private reservedUsd = 0;
   private exceeded = false;
 
   constructor(
@@ -87,16 +88,45 @@ export class BudgetTracker {
     this.judgeModel = judgeModel;
   }
 
-  checkBeforeCall(model: string, promptText: string, expectedOutputTokens = 1500): void {
+  /**
+   * Throws BudgetExceededError if the next call (plus any in-flight reservations) would exceed
+   * the cap. Returns the estimated USD cost of the call.
+   */
+  checkBeforeCall(model: string, promptText: string, expectedOutputTokens = 1500): number {
     const estInput = estimateTokens(promptText);
     const estCost = calculateUsageUsd(model, {
       inputTokens: estInput,
       outputTokens: expectedOutputTokens,
       cachedInputTokens: 0,
     });
-    if (this.budgetUsd > 0 && this.spentUsd + estCost > this.budgetUsd) {
+    const committed = this.spentUsd + this.reservedUsd;
+    if (this.budgetUsd > 0 && committed + estCost > this.budgetUsd) {
       this.exceeded = true;
-      throw new BudgetExceededError(this.spentUsd, this.budgetUsd, estCost);
+      throw new BudgetExceededError(committed, this.budgetUsd, estCost);
+    }
+    return estCost;
+  }
+
+  /**
+   * Concurrency-safe call wrapper: reserves the estimated cost before the call so parallel
+   * calls cannot jointly overshoot the cap, then settles the reservation against real usage.
+   */
+  async guardedCall(
+    model: string,
+    promptText: string,
+    expectedOutputTokens: number,
+    call: () => Promise<LLMResponse>,
+  ): Promise<LLMResponse> {
+    const reserved = this.checkBeforeCall(model, promptText, expectedOutputTokens);
+    this.reservedUsd += reserved;
+    try {
+      const res = await call();
+      this.reservedUsd = Math.max(0, this.reservedUsd - reserved);
+      this.record(model, res.usage);
+      return res;
+    } catch (err) {
+      this.reservedUsd = Math.max(0, this.reservedUsd - reserved);
+      throw err;
     }
   }
 

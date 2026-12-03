@@ -2,6 +2,7 @@ import path from "node:path";
 import { classifyHunk } from "../diff/classifier.ts";
 import { detectCrossFileMoves } from "../diff/moves.ts";
 import { parseUnifiedDiff } from "../diff/parser.ts";
+import { createNewSideReader } from "../diff/revision.ts";
 import { splitLargeHunks } from "../diff/subhunk.ts";
 import type {
   ClarifyingQuestion,
@@ -93,6 +94,7 @@ export function buildInitialLedger(
       workingHunks,
       options.subhunkLineThreshold ?? 40,
       options.cwd,
+      options.cwd ? createNewSideReader(options.cwd, options.source) : undefined,
     );
   }
   workingHunks = detectCrossFileMoves(workingHunks);

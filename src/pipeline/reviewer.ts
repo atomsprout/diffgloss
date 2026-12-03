@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { BudgetExceededError, BudgetTracker } from "../llm/budget.ts";
+import { DEFAULT_LLM_CONCURRENCY, mapWithConcurrency } from "../llm/concurrency.ts";
 import { createLLMClient, extractJsonFromText } from "../llm/providers.ts";
 import type { LLMClient } from "../llm/types.ts";
 import type { StructuredRule } from "../rules/engine.ts";
@@ -12,6 +13,9 @@ import type {
   RuleTelemetry,
 } from "../schema/types.ts";
 import { attachFindingsToHunks } from "./integrity.ts";
+
+/** Thrown for queued calls once the budget cap stopped verification. */
+class BudgetStopped extends Error {}
 
 const SPECIALIST_SYSTEM_PROMPT = `DIFFGLOSS_SPECIALIST_REVIEWER:
 You are a narrow-focus, read-only code reviewer operating under SYMMETRIC PROOF rules.
@@ -183,19 +187,20 @@ ${JSON.stringify(sanitizedPayload, null, 2)}
 </HUNKS_JSON>`;
 
     try {
-      budget.checkBeforeCall(
+      // guardedCall reserves budget so the parallel specialists cannot jointly overshoot it
+      const res = await budget.guardedCall(
         finderClient.model,
         SPECIALIST_SYSTEM_PROMPT + prompt,
         1500,
+        () =>
+          finderClient.complete({
+            system: SPECIALIST_SYSTEM_PROMPT,
+            messages: [{ role: "user", content: prompt }],
+            maxTokens: 2500,
+            temperature: 0,
+            jsonMode: true,
+          }),
       );
-      const res = await finderClient.complete({
-        system: SPECIALIST_SYSTEM_PROMPT,
-        messages: [{ role: "user", content: prompt }],
-        maxTokens: 2500,
-        temperature: 0,
-        jsonMode: true,
-      });
-      budget.record(finderClient.model, res.usage);
       const parsed = extractJsonFromText<SpecialistOutput>(res.text);
       return { specialist: spec.name, parsed };
     } catch (err) {
@@ -263,48 +268,75 @@ ${JSON.stringify(sanitizedPayload, null, 2)}
     (options.ruleTelemetry ?? ledger.rule_telemetry ?? []).map((t) => [t.id, t]),
   );
 
+  // Verify unique candidates concurrently; apply verdicts in candidate order (deterministic ids)
+  const toVerify: Array<{
+    specialist: string;
+    candidate: SpecialistCandidate;
+    hunk: HunkRecord;
+    fp: string;
+  }> = [];
+  const queuedFp = new Set<string>();
   for (const { specialist, candidate } of allCandidates) {
     const fp = fingerprintFinding(candidate);
-    if (seenFp.has(fp)) continue;
-
+    if (seenFp.has(fp) || queuedFp.has(fp)) continue;
     const hunk = hunkMap.get(candidate.hunk_id);
     if (!hunk) continue;
+    queuedFp.add(fp);
+    toVerify.push({ specialist, candidate, hunk, fp });
+  }
 
-    const verifyPrompt = `Candidate finding (${candidate.rule_id}, ${candidate.severity}) from ${specialist}:
+  let verifyBudgetHit = false;
+  const verdicts = await mapWithConcurrency(
+    toVerify,
+    Math.max(1, options.config.max_concurrency ?? DEFAULT_LLM_CONCURRENCY),
+    async ({ specialist, candidate, hunk }) => {
+      if (verifyBudgetHit) throw new BudgetStopped();
+      const verifyPrompt = `Candidate finding (${candidate.rule_id}, ${candidate.severity}) from ${specialist}:
 Path: ${candidate.path}:${candidate.lines[0]}-${candidate.lines[1]}
 Message: ${candidate.message}
 Claimed evidence: ${candidate.evidence}
 
 Actual diff hunk (${hunk.id}):
 ${hunk.patch}`;
+      try {
+        const vRes = await budget.guardedCall(
+          verifierClient.model,
+          FINDING_VERIFIER_SYSTEM_PROMPT + verifyPrompt,
+          300,
+          () =>
+            verifierClient.complete({
+              system: FINDING_VERIFIER_SYSTEM_PROMPT,
+              messages: [{ role: "user", content: verifyPrompt }],
+              maxTokens: 350,
+              temperature: 0,
+              jsonMode: true,
+            }),
+        );
+        return extractJsonFromText<{ verified?: boolean; reason?: string }>(vRes.text);
+      } catch (err) {
+        if (err instanceof BudgetExceededError) verifyBudgetHit = true;
+        throw err;
+      }
+    },
+  );
 
+  for (let i = 0; i < toVerify.length; i += 1) {
+    const { specialist, candidate, fp } = toVerify[i]!;
+    const result = verdicts[i]!;
     let verified = false;
     let verifyReason = "";
 
-    try {
-      budget.checkBeforeCall(
-        verifierClient.model,
-        FINDING_VERIFIER_SYSTEM_PROMPT + verifyPrompt,
-        300,
-      );
-      const vRes = await verifierClient.complete({
-        system: FINDING_VERIFIER_SYSTEM_PROMPT,
-        messages: [{ role: "user", content: verifyPrompt }],
-        maxTokens: 350,
-        temperature: 0,
-        jsonMode: true,
-      });
-      budget.record(verifierClient.model, vRes.usage);
-      const judged = extractJsonFromText<{ verified?: boolean; reason?: string }>(
-        vRes.text,
-      );
-      verified = Boolean(judged.verified);
-      verifyReason = judged.reason ?? "";
-    } catch (err) {
-      if (err instanceof BudgetExceededError) {
-        budget.markExceeded();
-        break;
-      }
+    if (result.ok) {
+      verified = Boolean(result.value.verified);
+      verifyReason = result.value.reason ?? "";
+    } else if (
+      result.error instanceof BudgetExceededError ||
+      result.error instanceof BudgetStopped
+    ) {
+      // Unverified candidates past the budget cap are dropped, as before
+      budget.markExceeded();
+      continue;
+    } else {
       verified = false;
       verifyReason = "Verification call failed; dropped to protect signal quality.";
     }

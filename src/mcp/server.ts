@@ -134,6 +134,15 @@ export async function handleMcpRequest(
           cwd,
           title: `Diffgloss: ${path.basename(cwd)}`,
           declaredIntent: typeof args.intent === "string" ? args.intent : undefined,
+          source: {
+            repo: path.basename(cwd),
+            diff_args:
+              typeof args.diff === "string"
+                ? ["--diff"]
+                : typeof args.range === "string" && args.range.trim()
+                  ? args.range.trim().split(/\s+/)
+                  : [],
+          },
           splitLargeHunks: cfg.split_large_hunks,
           subhunkLineThreshold: cfg.subhunk_line_threshold,
           ignorePatterns: cfg.ignore,

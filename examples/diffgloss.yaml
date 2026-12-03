@@ -20,6 +20,10 @@ effort: standard
 budget_usd: 1.5
 max_questions: 6
 
+# Max parallel LLM calls per stage (explain / repair / judge / audit / verify).
+# Lower it if your provider rate-limits; author CLI mode always runs sequentially.
+# max_concurrency: 4
+
 # Security & privacy defaults
 rules_from_base: true
 redact_secrets: true

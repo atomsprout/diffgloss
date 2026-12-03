@@ -195,6 +195,10 @@ export function loadConfig(
       typeof fileData.subhunk_line_threshold === "number"
         ? fileData.subhunk_line_threshold
         : DEFAULT_CONFIG.subhunk_line_threshold,
+    max_concurrency:
+      typeof fileData.max_concurrency === "number" && fileData.max_concurrency >= 1
+        ? Math.floor(fileData.max_concurrency)
+        : undefined,
     ...overrides,
   };
 

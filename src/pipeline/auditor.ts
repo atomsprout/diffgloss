@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { BudgetExceededError, BudgetTracker } from "../llm/budget.ts";
+import { DEFAULT_LLM_CONCURRENCY, mapWithConcurrency } from "../llm/concurrency.ts";
 import { createLLMClient, extractJsonFromText } from "../llm/providers.ts";
 import type { LLMClient } from "../llm/types.ts";
 import type {
@@ -68,6 +69,9 @@ export function extractChangedLinesWithNumbers(
   return out;
 }
 
+/** Thrown for queued calls once the budget cap stopped the audit. */
+class BudgetStopped extends Error {}
+
 export interface LineAuditOptions {
   config: DiffglossConfig;
   auditorClientOverride?: LLMClient;
@@ -114,12 +118,28 @@ export async function auditLedgerLines(
   const findings: AttachedFinding[] = [...(ledger.findings ?? [])];
   const seenFp = new Set(findings.map((f) => f.fingerprint));
 
-  for (let i = 0; i < targets.length; i += 1) {
-    const hunk = targets[i]!;
-    const changedLines = extractChangedLinesWithNumbers(hunk);
-    const validLineSet = new Set(changedLines.map((l) => l.line));
+  const concurrency = Math.max(
+    1,
+    options.config.max_concurrency ?? DEFAULT_LLM_CONCURRENCY,
+  );
+  let budgetHit = false;
 
-    const prompt = `File: ${hunk.path} (${hunk.id})
+  type AuditVerdict = {
+    status?: AuditStatus;
+    covered_lines?: number[];
+    omitted_lines?: number[];
+    note?: string;
+  };
+
+  // Calls overlap; results are applied strictly in hunk order (deterministic finding ids)
+  await mapWithConcurrency(
+    targets,
+    concurrency,
+    async (hunk): Promise<AuditVerdict> => {
+      if (budgetHit) throw new BudgetStopped();
+      const changedLines = extractChangedLinesWithNumbers(hunk);
+
+      const prompt = `File: ${hunk.path} (${hunk.id})
 Enclosing symbol: ${hunk.enclosing_symbol ?? "unknown"}
 Declared intent: ${ledger.overview.declared_intent ?? "(none)"}
 
@@ -135,28 +155,47 @@ ${changedLines.map((l) => `[${l.side} L${l.line}] ${l.prefix}${l.text}`).join("\
 Full hunk patch:
 ${hunk.patch}`;
 
-    try {
-      budget.checkBeforeCall(
-        client.model,
-        LINE_AUDITOR_SYSTEM_PROMPT + prompt,
-        350,
-      );
-      const res = await client.complete({
-        system: LINE_AUDITOR_SYSTEM_PROMPT,
-        messages: [{ role: "user", content: prompt }],
-        maxTokens: 450,
-        temperature: 0,
-        jsonMode: true,
-      });
-      budget.record(client.model, res.usage);
-
-      const parsed = extractJsonFromText<{
-        status?: AuditStatus;
-        covered_lines?: number[];
-        omitted_lines?: number[];
-        note?: string;
-      }>(res.text);
-
+      try {
+        const res = await budget.guardedCall(
+          client.model,
+          LINE_AUDITOR_SYSTEM_PROMPT + prompt,
+          350,
+          () =>
+            client.complete({
+              system: LINE_AUDITOR_SYSTEM_PROMPT,
+              messages: [{ role: "user", content: prompt }],
+              maxTokens: 450,
+              temperature: 0,
+              jsonMode: true,
+            }),
+        );
+        return extractJsonFromText<AuditVerdict>(res.text);
+      } catch (err) {
+        if (err instanceof BudgetExceededError) budgetHit = true;
+        throw err;
+      }
+    },
+    (result, i) => {
+      const hunk = targets[i]!;
+      if (!result.ok) {
+        const err = result.error;
+        if (err instanceof BudgetExceededError || err instanceof BudgetStopped) {
+          budget.markExceeded();
+          return;
+        }
+        hunk.audit = {
+          status: "pending",
+          auditor_model: client.model,
+          covered_lines: [],
+          omitted_lines: [],
+          note: `Audit skipped: ${err instanceof Error ? err.message : String(err)}`,
+          audited_at: new Date().toISOString(),
+        };
+        return;
+      }
+      const parsed = result.value;
+      const changedLines = extractChangedLinesWithNumbers(hunk);
+      const validLineSet = new Set(changedLines.map((l) => l.line));
       const covered = (parsed.covered_lines ?? []).filter((n) =>
         validLineSet.has(n),
       );
@@ -235,21 +274,8 @@ ${hunk.patch}`;
       }
 
       options.onHunkAudited?.(hunk, i + 1, targets.length);
-    } catch (err) {
-      if (err instanceof BudgetExceededError) {
-        budget.markExceeded();
-        break;
-      }
-      hunk.audit = {
-        status: "pending",
-        auditor_model: client.model,
-        covered_lines: [],
-        omitted_lines: [],
-        note: `Audit skipped: ${err instanceof Error ? err.message : String(err)}`,
-        audited_at: new Date().toISOString(),
-      };
-    }
-  }
+    },
+  );
 
   attachFindingsToHunks(ledger.hunks, findings);
   const coverage = computeCoverage(ledger.hunks);

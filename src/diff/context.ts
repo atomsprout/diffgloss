@@ -1,7 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import path from "node:path";
 import type { HunkRecord } from "../schema/types.ts";
+import { RevisionFileReader } from "./revision.ts";
 
 export interface HunkContextSnippet {
   hunk_id: string;
@@ -9,70 +8,112 @@ export interface HunkContextSnippet {
   call_sites: string[];
 }
 
+export interface HunkContextOptions {
+  windowLines?: number;
+  /** Include numbered surrounding lines (costs prompt tokens; off by default). */
+  includeSurrounding?: boolean;
+}
+
+type ContextHunk = Pick<HunkRecord, "id" | "path" | "new_range" | "enclosing_symbol">;
+
 function extractLikelySymbolName(symbolHeader: string | undefined): string | null {
   if (!symbolHeader) return null;
   const match =
     /\b(?:function|class|def|fn|func|const|let|var)\s+([A-Za-z_][A-Za-z0-9_]{2,})/.exec(
       symbolHeader,
-    ) ?? /\b([A-Za-z_][A-Za-z0-9_]{3,})\s*\(/.exec(symbolHeader);
+    ) ??
+    /\b([A-Za-z_][A-Za-z0-9_]{3,})\s*\(/.exec(symbolHeader) ??
+    // AST-qualified names such as `AuthService.verifyToken`
+    /(?:^|\.)([A-Za-z_][A-Za-z0-9_]{2,})$/.exec(symbolHeader.trim());
   return match?.[1] ?? null;
 }
 
 /**
- * Extracts bounded surrounding file lines (+/- windowLines) and lightweight repo call-sites
- * via `git grep` so the explainer has targeted context without stuffing the whole codebase.
+ * Collects bounded, targeted context for hunks: lightweight repo call-sites via `git grep`
+ * and (optionally) surrounding lines. Reads the diff's new-side snapshot through `reader`
+ * and memoizes greps per symbol, so many hunks inside one symbol cost a single grep.
  */
-export function extractHunkContext(
-  cwd: string,
-  hunk: Pick<HunkRecord, "id" | "path" | "new_range" | "enclosing_symbol">,
-  windowLines = 12,
-): HunkContextSnippet {
-  let surrounding_code: string | undefined;
-  const absPath = path.join(cwd, hunk.path);
+export class HunkContextCollector {
+  private readonly reader: RevisionFileReader;
+  private readonly grepMemo = new Map<string, string[]>();
 
-  if (existsSync(absPath) && hunk.new_range[0] > 0) {
-    try {
-      const fileLines = readFileSync(absPath, "utf8").split(/\r?\n/);
-      const start = Math.max(1, hunk.new_range[0] - windowLines);
-      const end = Math.min(fileLines.length, hunk.new_range[1] + windowLines);
-      const numbered: string[] = [];
-      for (let ln = start; ln <= end; ln += 1) {
-        numbered.push(`${ln}: ${fileLines[ln - 1] ?? ""}`);
-      }
-      surrounding_code = numbered.join("\n");
-    } catch {
-      // Non-fatal: file might be deleted or unreadable
-    }
+  constructor(cwd: string, reader?: RevisionFileReader) {
+    this.reader = reader ?? new RevisionFileReader(cwd);
   }
 
-  const call_sites: string[] = [];
-  const sym = extractLikelySymbolName(hunk.enclosing_symbol);
-  if (sym) {
+  collect(hunk: ContextHunk, options: HunkContextOptions = {}): HunkContextSnippet {
+    const windowLines = options.windowLines ?? 12;
+    let surrounding_code: string | undefined;
+
+    if (options.includeSurrounding && hunk.new_range[0] > 0) {
+      const text = this.reader.read(hunk.path);
+      if (text !== null) {
+        const fileLines = text.split(/\r?\n/);
+        const start = Math.max(1, hunk.new_range[0] - windowLines);
+        const end = Math.min(fileLines.length, hunk.new_range[1] + windowLines);
+        const numbered: string[] = [];
+        for (let ln = start; ln <= end; ln += 1) {
+          numbered.push(`${ln}: ${fileLines[ln - 1] ?? ""}`);
+        }
+        surrounding_code = numbered.join("\n");
+      }
+    }
+
+    const sym = extractLikelySymbolName(hunk.enclosing_symbol);
+    const call_sites = sym
+      ? this.grepSymbol(sym)
+          .filter((line) => !line.startsWith(`${hunk.path}:`))
+          .slice(0, 5)
+      : [];
+
+    return { hunk_id: hunk.id, surrounding_code, call_sites };
+  }
+
+  private grepSymbol(sym: string): string[] {
+    const hit = this.grepMemo.get(sym);
+    if (hit) return hit;
+
+    const lines: string[] = [];
     try {
       const raw = execFileSync(
         "git",
-        ["grep", "-n", "-F", "--max-count=3", sym],
+        ["grep", "-n", "-F", "-w", "--max-count=3", sym, ...this.reader.grepTargetArgs()],
         {
-          cwd,
+          cwd: this.reader.cwd,
           encoding: "utf8",
           stdio: ["ignore", "pipe", "ignore"],
           maxBuffer: 1024 * 1024,
         },
       );
+      const prefix = this.reader.grepLinePrefix();
       for (const line of raw.split("\n")) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith(`${hunk.path}:`)) continue;
-        call_sites.push(trimmed.slice(0, 140));
-        if (call_sites.length >= 5) break;
+        let trimmed = line.trim();
+        if (!trimmed) continue;
+        if (prefix && trimmed.startsWith(prefix)) trimmed = trimmed.slice(prefix.length);
+        lines.push(trimmed.slice(0, 140));
+        // Keep extra so per-hunk filtering of the hunk's own file still leaves 5
+        if (lines.length >= 40) break;
       }
     } catch {
-      // git grep returns exit code 1 when no matches found
+      // git grep exits 1 when there are no matches
     }
+    this.grepMemo.set(sym, lines);
+    return lines;
   }
+}
 
-  return {
-    hunk_id: hunk.id,
-    surrounding_code,
-    call_sites,
-  };
+/**
+ * One-shot helper kept for API compatibility. Prefer a shared HunkContextCollector when
+ * processing many hunks.
+ */
+export function extractHunkContext(
+  cwd: string,
+  hunk: ContextHunk,
+  windowLines = 12,
+  reader?: RevisionFileReader,
+): HunkContextSnippet {
+  return new HunkContextCollector(cwd, reader).collect(hunk, {
+    windowLines,
+    includeSurrounding: true,
+  });
 }

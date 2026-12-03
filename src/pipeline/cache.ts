@@ -8,7 +8,16 @@ import type {
   HunkStatus,
   HunkWhat,
   HunkWhy,
+  RiskLevel,
 } from "../schema/types.ts";
+
+/** Semantic group the hunk belonged to when explained, so cache hits keep their grouping. */
+export interface CachedGroupInfo {
+  title: string;
+  intent: string;
+  order_rationale?: string;
+  risk: RiskLevel;
+}
 
 export interface CachedHunkEntry {
   cache_key: string;
@@ -19,6 +28,7 @@ export interface CachedHunkEntry {
   why?: HunkWhy;
   explainer_meta?: HunkExplainerMeta;
   audit?: HunkAudit;
+  group?: CachedGroupInfo;
 }
 
 export function computeHunkCacheKey(params: {

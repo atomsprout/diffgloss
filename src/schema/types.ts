@@ -342,4 +342,6 @@ export interface DiffglossConfig {
   ignore: string[];
   split_large_hunks: boolean;
   subhunk_line_threshold: number;
+  /** Max parallel LLM calls per stage (default 4; author CLI mode always runs 1). */
+  max_concurrency?: number;
 }

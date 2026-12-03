@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { LoadedRuleDoc } from "../config/loader.ts";
-import { extractHunkContext } from "../diff/context.ts";
+import { HunkContextCollector } from "../diff/context.ts";
+import { createNewSideReader } from "../diff/revision.ts";
 import {
   createAuthorCliClient,
   resolvePreferredAuthorCli,
@@ -11,8 +12,9 @@ import {
   calculateUsageUsd,
   estimateTokens,
 } from "../llm/budget.ts";
+import { DEFAULT_LLM_CONCURRENCY, mapWithConcurrency } from "../llm/concurrency.ts";
 import { createLLMClient, extractJsonFromText } from "../llm/providers.ts";
-import type { LLMClient } from "../llm/types.ts";
+import type { LLMClient, LLMRequest } from "../llm/types.ts";
 import type {
   AttachedFinding,
   Citation,
@@ -26,7 +28,7 @@ import type {
   WhySource,
 } from "../schema/types.ts";
 import { computeCoverage, verifyHunkCitations } from "../schema/validate.ts";
-import { computeHunkCacheKey, HunkResultCache } from "./cache.ts";
+import { type CachedGroupInfo, computeHunkCacheKey, HunkResultCache } from "./cache.ts";
 import { attachFindingsToHunks } from "./integrity.ts";
 
 const EXPLAINER_SYSTEM_PROMPT = `You are Diffgloss, an evidence-first code change explainer.
@@ -120,14 +122,28 @@ function batchHunks(
   return batches;
 }
 
-function buildBatchPrompt(
-  cwd: string,
-  batch: HunkRecord[],
+/**
+ * Context shared by every batch in a run (repo rules + declared intent). Sent as the cacheable
+ * `systemContext` so repeated batches pay cached-input rates instead of full price.
+ */
+function buildSharedContext(
   declaredIntent: string | undefined,
   ruleDocs: LoadedRuleDoc[],
 ): string {
+  const rulesBlock =
+    ruleDocs.length > 0
+      ? `<REPO_RULES>\n${ruleDocs
+          .map((d) => `--- ${d.path} (${d.source}) ---\n${d.content}`)
+          .join("\n\n")}\n</REPO_RULES>\n\n`
+      : "";
+  return `${rulesBlock}<DECLARED_INTENT>
+${declaredIntent ?? ""}
+</DECLARED_INTENT>`;
+}
+
+function buildBatchPrompt(batch: HunkRecord[], contexts: HunkContextCollector): string {
   const payload = batch.map((h) => {
-    const ctx = extractHunkContext(cwd, h, 8);
+    const ctx = contexts.collect(h);
     return {
       id: h.id,
       path: h.path,
@@ -145,18 +161,7 @@ function buildBatchPrompt(
     };
   });
 
-  const rulesBlock =
-    ruleDocs.length > 0
-      ? `<REPO_RULES>\n${ruleDocs
-          .map((d) => `--- ${d.path} (${d.source}) ---\n${d.content}`)
-          .join("\n\n")}\n</REPO_RULES>\n\n`
-      : "";
-
-  return `${rulesBlock}<DECLARED_INTENT>
-${declaredIntent ?? ""}
-</DECLARED_INTENT>
-
-<HUNKS_JSON>
+  return `<HUNKS_JSON>
 ${JSON.stringify(payload, null, 2)}
 </HUNKS_JSON>
 
@@ -195,17 +200,18 @@ export function estimateExplainCost(
   const targets = ledger.hunks.filter((h) => h.status !== "collapsed");
   const batches = batchHunks(targets);
   const ruleDocs = options.ruleDocs ?? [];
+  const sharedContext = buildSharedContext(ledger.overview.declared_intent, ruleDocs);
+  const contexts = new HunkContextCollector(
+    options.cwd,
+    createNewSideReader(options.cwd, ledger.source),
+  );
   let estInput = 0;
   let estOutput = 0;
 
   for (const batch of batches) {
-    const prompt = buildBatchPrompt(
-      options.cwd,
-      batch,
-      ledger.overview.declared_intent,
-      ruleDocs,
-    );
-    estInput += estimateTokens(EXPLAINER_SYSTEM_PROMPT + prompt);
+    const prompt = buildBatchPrompt(batch, contexts);
+    // Conservative: assume no prompt-cache hits on the shared context
+    estInput += estimateTokens(EXPLAINER_SYSTEM_PROMPT + sharedContext + prompt);
     estOutput += Math.min(3500, batch.length * 240 + 300);
   }
 
@@ -234,6 +240,20 @@ export function estimateExplainCost(
   };
 }
 
+/** Thrown for queued calls once the budget cap stopped the stage. */
+class BudgetStopped extends Error {}
+
+const CACHED_FALLBACK_GROUP: CachedGroupInfo = {
+  title: "Previously explained changes (cached)",
+  intent: "Hunks restored from the explanation cache without stored group metadata.",
+  risk: "low",
+};
+
+function errorMessage(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.length > 200 ? `${msg.slice(0, 200)}…` : msg;
+}
+
 export async function explainLedger(
   ledger: ExplanationLedger,
   options: ExplainOptions,
@@ -247,6 +267,7 @@ export async function explainLedger(
     options.config.explainer_mode ?? "api_model";
   let client = options.clientOverride;
   let authorSessionId: string | undefined;
+  let usingAuthorCli = false;
 
   if (!client && explainerMode === "author_cli") {
     const cliKind = resolvePreferredAuthorCli(options.config.author_cli ?? "auto");
@@ -258,6 +279,7 @@ export async function explainLedger(
         cwd: options.cwd,
         sessionId: authorSessionId,
       });
+      usingAuthorCli = true;
     } else {
       // Graceful fallback to configured API model if neither claude nor codex is installed
       explainerMode = "api_model";
@@ -273,6 +295,7 @@ export async function explainLedger(
       apiKeyEnv: options.config.api_key_env,
     });
   }
+  const explainer = client;
 
   const runJudge =
     options.runJudge ?? options.config.effort === "deep";
@@ -288,34 +311,47 @@ export async function explainLedger(
       })
     : undefined;
 
+  // Local author CLIs resume/fork one session; keep those strictly sequential.
+  const concurrency = usingAuthorCli
+    ? 1
+    : Math.max(1, options.config.max_concurrency ?? DEFAULT_LLM_CONCURRENCY);
+
   const budget = new BudgetTracker(
-    client.provider,
-    client.model,
+    explainer.provider,
+    explainer.model,
     options.config.budget_usd,
     judgeClient?.model,
   );
 
   // Check content-addressed hunk cache so unchanged hunks skip repeat LLM calls
   const cache = options.useCache !== false ? new HunkResultCache(options.cwd) : null;
-  const explainerKey = `${explainerMode}:${client.provider}:${client.model}`;
+  const explainerKey = `${explainerMode}:${explainer.provider}:${explainer.model}`;
+  const cacheKeyFor = (h: HunkRecord) =>
+    computeHunkCacheKey({
+      hunk: h,
+      declaredIntent: ledger.overview.declared_intent,
+      explainerKey,
+    });
   const uncachedTargets: HunkRecord[] = [];
+  const cachedGroups: Array<{ info: CachedGroupInfo; hunk_ids: string[] }> = [];
   for (const h of targets) {
     if (cache) {
-      const cKey = computeHunkCacheKey({
-        hunk: h,
-        declaredIntent: ledger.overview.declared_intent,
-        explainerKey,
-      });
-      const hit = cache.get(cKey);
+      const hit = cache.get(cacheKeyFor(h));
       if (hit && hit.what?.citations_valid) {
         h.status = hit.status;
         h.what = hit.what;
         if (hit.why) h.why = hit.why;
         h.explainer_meta = {
-          ...(hit.explainer_meta ?? { mode: explainerMode, adapter: client.provider }),
+          ...(hit.explainer_meta ?? { mode: explainerMode, adapter: explainer.provider }),
           cached: true,
         };
         if (hit.audit) h.audit = hit.audit;
+        const info = hit.group ?? CACHED_FALLBACK_GROUP;
+        const existing = cachedGroups.find(
+          (g) => g.info.title === info.title && g.info.intent === info.intent,
+        );
+        if (existing) existing.hunk_ids.push(h.id);
+        else cachedGroups.push({ info, hunk_ids: [h.id] });
         continue;
       }
     }
@@ -323,14 +359,21 @@ export async function explainLedger(
   }
 
   const ruleDocs = options.ruleDocs ?? [];
+  const sharedContext = buildSharedContext(ledger.overview.declared_intent, ruleDocs);
+  const contexts = new HunkContextCollector(
+    options.cwd,
+    createNewSideReader(options.cwd, ledger.source),
+  );
   const batches = batchHunks(uncachedTargets);
   const hunkMap = new Map(ledger.hunks.map((h) => [h.id, h]));
   const existingQuestions = new Map(ledger.questions.map((q) => [q.id, q]));
   let qCounter = ledger.questions.length;
   const newGroups: ExplanationGroup[] = [];
+  const groupOfHunk = new Map<string, CachedGroupInfo>();
   const behaviorSummaries: string[] = [];
   const extraFindings: AttachedFinding[] = [...(ledger.findings ?? [])];
-  let processedCount = targets.length - uncachedTargets.length;
+  const cachedCount = targets.length - uncachedTargets.length;
+  let processedCount = cachedCount;
   options.onProgress?.(
     "explaining",
     processedCount,
@@ -338,130 +381,228 @@ export async function explainLedger(
     processedCount > 0 ? `Loaded ${processedCount} hunk(s) from cache` : "Starting explanation...",
   );
 
-  for (const batch of batches) {
-    const prompt = buildBatchPrompt(
-      options.cwd,
-      batch,
-      ledger.overview.declared_intent,
-      ruleDocs,
-    );
+  // ---- Stage A: explain batches concurrently (results are applied in batch order below) ----
+  let explainBudgetHit = false;
+  const callExplainer = async (batch: HunkRecord[]): Promise<LLMExplainerOutput> => {
+    if (explainBudgetHit) throw new BudgetStopped();
+    const prompt = buildBatchPrompt(batch, contexts);
+    const req: LLMRequest = {
+      system: EXPLAINER_SYSTEM_PROMPT,
+      systemContext: sharedContext,
+      messages: [{ role: "user", content: prompt }],
+      maxTokens: 4096,
+      temperature: 0,
+      jsonMode: true,
+    };
+    let lastError: unknown;
+    // One retry covers transient failures and malformed JSON; HTTP-level retries live in fetchWithRetry
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const res = await budget.guardedCall(
+          explainer.model,
+          EXPLAINER_SYSTEM_PROMPT + sharedContext + prompt,
+          2400,
+          () => explainer.complete(req),
+        );
+        const parsed = extractJsonFromText<LLMExplainerOutput>(res.text);
+        processedCount += batch.length;
+        const shown = Math.min(processedCount, targets.length);
+        options.onProgress?.(
+          "explaining",
+          shown,
+          targets.length,
+          `Explained ${shown}/${targets.length} hunks via ${explainer.provider}`,
+        );
+        return parsed;
+      } catch (err) {
+        if (err instanceof BudgetExceededError) {
+          explainBudgetHit = true;
+          throw err;
+        }
+        lastError = err;
+      }
+    }
+    throw lastError;
+  };
 
-    try {
-      budget.checkBeforeCall(client.model, EXPLAINER_SYSTEM_PROMPT + prompt, 2400);
-      const res = await client.complete({
-        system: EXPLAINER_SYSTEM_PROMPT,
-        messages: [{ role: "user", content: prompt }],
-        maxTokens: 4096,
-        temperature: 0,
-        jsonMode: true,
-      });
-      budget.record(client.model, res.usage);
+  const batchResults = await mapWithConcurrency(batches, concurrency, callExplainer);
 
-      const parsed = extractJsonFromText<LLMExplainerOutput>(res.text);
-      if (parsed.behavior_change) {
-        behaviorSummaries.push(parsed.behavior_change);
+  const failedBatches: Array<{ batch: HunkRecord[]; error: unknown }> = [];
+  let succeededBatches = 0;
+  const invalidForRepair: Array<{ hunk: HunkRecord; errors: string[] }> = [];
+
+  const applyHunkItem = (item: LLMExplainerHunk): void => {
+    const hunk = hunkMap.get(item.id);
+    if (!hunk || hunk.status === "collapsed") return;
+
+    if (item.risk) hunk.risk = item.risk;
+    hunk.explainer_meta = {
+      mode: explainerMode,
+      adapter: `${explainer.provider}/${explainer.model}`,
+      session_id: authorSessionId,
+      cached: false,
+    };
+
+    if (item.status === "explained" && item.what_text) {
+      hunk.status = "explained";
+      hunk.what = {
+        text: item.what_text,
+        citations: item.citations ?? [],
+        citations_valid: false,
+        semantic_grounding: "unchecked",
+      };
+      const check = verifyHunkCitations(hunk);
+      hunk.what.citations_valid = check.valid;
+      if (!check.valid) {
+        hunk.what.citation_errors = check.errors;
+        invalidForRepair.push({ hunk, errors: check.errors });
       }
 
-      const invalidForRepair: Array<{ hunk: HunkRecord; errors: string[] }> = [];
-
-      for (const item of parsed.hunks ?? []) {
-        const hunk = hunkMap.get(item.id);
-        if (!hunk || hunk.status === "collapsed") continue;
-
-        if (item.risk) hunk.risk = item.risk;
-        hunk.explainer_meta = {
-          mode: explainerMode,
-          adapter: `${client.provider}/${client.model}`,
-          session_id: authorSessionId,
-          cached: false,
+      // Preserve stronger provenance (e.g. write-time hook or transcript) if already attached
+      if (!hunk.why || hunk.why.source === "missing") {
+        hunk.why = {
+          text: item.why_text ?? "Inferred from diff context.",
+          source: item.why_source ?? "reviewer_inferred",
+          evidence:
+            item.why_source === "declared_intent" && ledger.overview.declared_intent
+              ? [
+                  {
+                    kind: "declared_intent",
+                    ref: ledger.overview.declared_intent_ref ?? "prompt",
+                    excerpt:
+                      ledger.overview.declared_intent.length > 140
+                        ? `${ledger.overview.declared_intent.slice(0, 140).replace(/\s+\S*$/, "")}…`
+                        : ledger.overview.declared_intent,
+                  },
+                ]
+              : [],
+          verification: "not_checked",
         };
-
-        if (item.status === "explained" && item.what_text) {
-          hunk.status = "explained";
-          hunk.what = {
-            text: item.what_text,
-            citations: item.citations ?? [],
-            citations_valid: false,
-            semantic_grounding: "unchecked",
-          };
-          const check = verifyHunkCitations(hunk);
-          hunk.what.citations_valid = check.valid;
-          if (!check.valid) {
-            hunk.what.citation_errors = check.errors;
-            invalidForRepair.push({ hunk, errors: check.errors });
-          }
-
-          // Preserve stronger provenance (e.g. write-time hook or transcript) if already attached
-          if (!hunk.why || hunk.why.source === "missing") {
-            hunk.why = {
-              text: item.why_text ?? "Inferred from diff context.",
-              source: item.why_source ?? "reviewer_inferred",
-              evidence:
-                item.why_source === "declared_intent" && ledger.overview.declared_intent
-                  ? [
-                      {
-                        kind: "declared_intent",
-                        ref: ledger.overview.declared_intent_ref ?? "prompt",
-                        excerpt:
-                          ledger.overview.declared_intent.length > 140
-                            ? `${ledger.overview.declared_intent.slice(0, 140).replace(/\s+\S*$/, "")}…`
-                            : ledger.overview.declared_intent,
-                      },
-                    ]
-                  : [],
-              verification: "not_checked",
-            };
-          }
-          // Prune stale deterministic placeholder question once hunk is validly explained
-          if (hunk.what.citations_valid && hunk.questions && hunk.questions.length > 0) {
-            const kept: string[] = [];
-            for (const qid of hunk.questions) {
-              const q = existingQuestions.get(qid);
-              if (q && q.trigger === "no_evidence_for_why" && !q.answer) {
-                existingQuestions.delete(qid);
-              } else {
-                kept.push(qid);
-              }
-            }
-            hunk.questions = kept.length > 0 ? kept : undefined;
-          }
-        } else {
-          hunk.status = "unexplained";
-          if (!hunk.why || hunk.why.source === "missing") {
-            hunk.why = {
-              text:
-                item.why_text ??
-                "Insufficient evidence in diff or declared intent to explain this change.",
-              source: "missing",
-              evidence: [],
-              verification: "not_checked",
-            };
-          }
-          if (
-            item.question &&
-            existingQuestions.size < options.config.max_questions &&
-            (!hunk.questions || hunk.questions.length === 0)
-          ) {
-            qCounter += 1;
-            const qid = `q${qCounter}`;
-            const q: ClarifyingQuestion = {
-              id: qid,
-              hunk_ids: [hunk.id],
-              trigger: item.trigger ?? "no_evidence_for_why",
-              question: item.question,
-              channel: "human",
-            };
-            existingQuestions.set(qid, q);
-            hunk.questions = [qid];
+      }
+      // Prune stale deterministic placeholder question once hunk is validly explained
+      if (hunk.what.citations_valid && hunk.questions && hunk.questions.length > 0) {
+        const kept: string[] = [];
+        for (const qid of hunk.questions) {
+          const q = existingQuestions.get(qid);
+          if (q && q.trigger === "no_evidence_for_why" && !q.answer) {
+            existingQuestions.delete(qid);
+          } else {
+            kept.push(qid);
           }
         }
+        hunk.questions = kept.length > 0 ? kept : undefined;
       }
+    } else {
+      hunk.status = "unexplained";
+      if (!hunk.why || hunk.why.source === "missing") {
+        hunk.why = {
+          text:
+            item.why_text ??
+            "Insufficient evidence in diff or declared intent to explain this change.",
+          source: "missing",
+          evidence: [],
+          verification: "not_checked",
+        };
+      }
+      if (
+        item.question &&
+        existingQuestions.size < options.config.max_questions &&
+        (!hunk.questions || hunk.questions.length === 0)
+      ) {
+        qCounter += 1;
+        const qid = `q${qCounter}`;
+        const q: ClarifyingQuestion = {
+          id: qid,
+          hunk_ids: [hunk.id],
+          trigger: item.trigger ?? "no_evidence_for_why",
+          question: item.question,
+          channel: "human",
+        };
+        existingQuestions.set(qid, q);
+        hunk.questions = [qid];
+      }
+    }
+  };
 
-      // Single targeted repair pass for any hunk that failed mechanical citation checks
-      if (invalidForRepair.length > 0) {
-        for (const broken of invalidForRepair) {
-          // Honest demotion if repair fails or budget is tight
-          const repairPrompt = `Fix the citations/symbols for hunk ${broken.hunk.id} (${broken.hunk.path}).
+  batchResults.forEach((result, i) => {
+    const batch = batches[i]!;
+    if (!result.ok) {
+      if (
+        !(result.error instanceof BudgetExceededError) &&
+        !(result.error instanceof BudgetStopped)
+      ) {
+        failedBatches.push({ batch, error: result.error });
+      } else {
+        budget.markExceeded();
+      }
+      return;
+    }
+    succeededBatches += 1;
+    const parsed = result.value;
+    if (parsed.behavior_change) behaviorSummaries.push(parsed.behavior_change);
+    for (const item of parsed.hunks ?? []) applyHunkItem(item);
+
+    // Collect semantic groups from batch output
+    for (const g of parsed.groups ?? []) {
+      const validIds = (g.hunk_ids ?? []).filter((id) => hunkMap.has(id));
+      if (validIds.length === 0) continue;
+      const risk = g.risk ?? "low";
+      newGroups.push({
+        id: `g${newGroups.length + 1}`,
+        title: g.title,
+        intent: g.intent,
+        order_rationale: g.order_rationale,
+        risk,
+        hunk_ids: validIds,
+      });
+      for (const id of validIds) {
+        if (!groupOfHunk.has(id)) {
+          groupOfHunk.set(id, {
+            title: g.title,
+            intent: g.intent,
+            order_rationale: g.order_rationale,
+            risk,
+          });
+        }
+      }
+    }
+  });
+
+  // A run where every call failed (bad key, wrong base_url, ...) is a configuration error,
+  // not "everything is unexplained" — surface it instead of producing a misleading ledger.
+  if (failedBatches.length > 0 && succeededBatches === 0 && cachedCount === 0) {
+    throw failedBatches[0]!.error;
+  }
+
+  // Degrade failed batches honestly instead of discarding the rest of the (paid-for) run
+  for (const { batch, error } of failedBatches) {
+    for (const hunk of batch) {
+      hunk.status = "unexplained";
+      if (!hunk.why || hunk.why.source === "missing") {
+        hunk.why = {
+          text: `Explainer call failed for this hunk's batch: ${errorMessage(error)}`,
+          source: "missing",
+          evidence: [],
+          verification: "not_checked",
+        };
+      }
+    }
+    options.onProgress?.(
+      "explaining",
+      Math.min(processedCount, targets.length),
+      targets.length,
+      `Batch of ${batch.length} hunk(s) failed and was marked unexplained: ${errorMessage(error)}`,
+    );
+  }
+
+  // ---- Stage B: targeted repair pass for hunks that failed mechanical citation checks ----
+  let repairBudgetHit = false;
+  const repairResults = await mapWithConcurrency(
+    invalidForRepair,
+    concurrency,
+    async (broken) => {
+      if (repairBudgetHit) throw new BudgetStopped();
+      const repairPrompt = `Fix the citations/symbols for hunk ${broken.hunk.id} (${broken.hunk.path}).
 Validation errors:
 ${broken.errors.map((e) => `- ${e}`).join("\n")}
 
@@ -470,170 +611,183 @@ Patch:
 ${broken.hunk.patch}
 
 Return JSON: {"what_text": "...", "citations": [{"path": "${broken.hunk.path}", "lines": [start, end], "side": "new" | "old"}]}`;
-
-          let repaired = false;
-          try {
-            budget.checkBeforeCall(client.model, EXPLAINER_SYSTEM_PROMPT + repairPrompt, 600);
-            const repairRes = await client.complete({
+      try {
+        const res = await budget.guardedCall(
+          explainer.model,
+          EXPLAINER_SYSTEM_PROMPT + repairPrompt,
+          600,
+          () =>
+            explainer.complete({
               system: EXPLAINER_SYSTEM_PROMPT,
               messages: [{ role: "user", content: repairPrompt }],
               maxTokens: 1024,
               temperature: 0,
               jsonMode: true,
-            });
-            budget.record(client.model, repairRes.usage);
-            const fixed = extractJsonFromText<{
-              what_text?: string;
-              citations?: Citation[];
-            }>(repairRes.text);
-            if (fixed.what_text && fixed.citations) {
-              broken.hunk.what = {
-                text: fixed.what_text,
-                citations: fixed.citations,
-                citations_valid: false,
-                semantic_grounding: "unchecked",
-              };
-              const recheck = verifyHunkCitations(broken.hunk);
-              broken.hunk.what.citations_valid = recheck.valid;
-              broken.hunk.what.citation_errors = recheck.valid
-                ? undefined
-                : recheck.errors;
-              repaired = recheck.valid;
-            }
-          } catch (err) {
-            if (err instanceof BudgetExceededError) {
-              budget.markExceeded();
-            }
-          }
-
-          if (!repaired) {
-            broken.hunk.status = "unexplained";
-            const fid = `f_cite_${extraFindings.length + 1}`;
-            extraFindings.push({
-              id: fid,
-              rule_id: "diffgloss/citation-verification-failed",
-              tool: "diffgloss-verifier",
-              severity: "important",
-              category: "intent_mismatch",
-              path: broken.hunk.path,
-              lines:
-                broken.hunk.new_range[0] > 0
-                  ? broken.hunk.new_range
-                  : broken.hunk.old_range,
-              hunk_id: broken.hunk.id,
-              message: `Explanation demoted to unexplained after failing mechanical citation check: ${broken.errors.join("; ")}`,
-              fingerprint: createHash("sha256")
-                .update(`cite-fail:${broken.hunk.id}`)
-                .digest("hex")
-                .slice(0, 16),
-            });
-          }
-        }
+            }),
+        );
+        return extractJsonFromText<{ what_text?: string; citations?: Citation[] }>(res.text);
+      } catch (err) {
+        if (err instanceof BudgetExceededError) repairBudgetHit = true;
+        throw err;
       }
+    },
+  );
 
-      // Collect semantic groups from batch output
-      for (const g of parsed.groups ?? []) {
-        const validIds = g.hunk_ids.filter((id) => hunkMap.has(id));
-        if (validIds.length === 0) continue;
-        newGroups.push({
-          id: `g${newGroups.length + 1}`,
-          title: g.title,
-          intent: g.intent,
-          order_rationale: g.order_rationale,
-          risk: g.risk ?? "low",
-          hunk_ids: validIds,
+  repairResults.forEach((result, i) => {
+    const broken = invalidForRepair[i]!;
+    let repaired = false;
+    if (result.ok && result.value.what_text && result.value.citations) {
+      broken.hunk.what = {
+        text: result.value.what_text,
+        citations: result.value.citations,
+        citations_valid: false,
+        semantic_grounding: "unchecked",
+      };
+      const recheck = verifyHunkCitations(broken.hunk);
+      broken.hunk.what.citations_valid = recheck.valid;
+      broken.hunk.what.citation_errors = recheck.valid ? undefined : recheck.errors;
+      repaired = recheck.valid;
+    } else if (
+      !result.ok &&
+      (result.error instanceof BudgetExceededError || result.error instanceof BudgetStopped)
+    ) {
+      budget.markExceeded();
+    }
+
+    if (!repaired) {
+      // Honest demotion if repair fails or budget is tight
+      broken.hunk.status = "unexplained";
+      const fid = `f_cite_${extraFindings.length + 1}`;
+      extraFindings.push({
+        id: fid,
+        rule_id: "diffgloss/citation-verification-failed",
+        tool: "diffgloss-verifier",
+        severity: "important",
+        category: "intent_mismatch",
+        path: broken.hunk.path,
+        lines:
+          broken.hunk.new_range[0] > 0
+            ? broken.hunk.new_range
+            : broken.hunk.old_range,
+        hunk_id: broken.hunk.id,
+        message: `Explanation demoted to unexplained after failing mechanical citation check: ${broken.errors.join("; ")}`,
+        fingerprint: createHash("sha256")
+          .update(`cite-fail:${broken.hunk.id}`)
+          .digest("hex")
+          .slice(0, 16),
+      });
+    }
+  });
+
+  // Save validly explained hunks (with their group) to the disk cache
+  if (cache) {
+    for (const h of uncachedTargets) {
+      if (h.status === "explained" && h.what?.citations_valid) {
+        cache.set({
+          cache_key: cacheKeyFor(h),
+          hunk_id: h.id,
+          saved_at: new Date().toISOString(),
+          status: h.status,
+          what: h.what,
+          why: h.why,
+          explainer_meta: h.explainer_meta,
+          group: groupOfHunk.get(h.id),
         });
       }
-
-      processedCount += batch.length;
-      options.onProgress?.(
-        "explaining",
-        Math.min(processedCount, targets.length),
-        targets.length,
-        `Explained ${Math.min(processedCount, targets.length)}/${targets.length} hunks via ${client.provider}`,
-      );
-
-      // Save validly explained hunks to disk cache
-      if (cache) {
-        for (const h of batch) {
-          if (h.status === "explained" && h.what?.citations_valid) {
-            cache.set({
-              cache_key: computeHunkCacheKey({
-                hunk: h,
-                declaredIntent: ledger.overview.declared_intent,
-                explainerKey,
-              }),
-              hunk_id: h.id,
-              saved_at: new Date().toISOString(),
-              status: h.status,
-              what: h.what,
-              why: h.why,
-              explainer_meta: h.explainer_meta,
-            });
-          }
-        }
-      }
-    } catch (err) {
-      if (err instanceof BudgetExceededError) {
-        budget.markExceeded();
-        break;
-      }
-      throw err;
     }
   }
 
-  // Optional Cold-Start Semantic Grounding Judge pass
+  // ---- Stage C: optional cold-start semantic grounding judge (concurrent) ----
   if (judgeClient) {
     const explainedTargets = ledger.hunks.filter(
       (h) => h.status === "explained" && h.what?.citations_valid,
     );
-    for (const h of explainedTargets) {
-      const judgePrompt = `File: ${h.path}
+    let judgeBudgetHit = false;
+    const judgeResults = await mapWithConcurrency(
+      explainedTargets,
+      concurrency,
+      async (h) => {
+        if (judgeBudgetHit) throw new BudgetStopped();
+        const judgePrompt = `File: ${h.path}
 Proposed WHAT explanation:
 ${h.what!.text}
 
 Actual unified diff hunk:
 ${h.patch}`;
-      try {
-        budget.checkBeforeCall(
-          judgeClient.model,
-          SEMANTIC_JUDGE_SYSTEM_PROMPT + judgePrompt,
-          250,
-        );
-        const res = await judgeClient.complete({
-          system: SEMANTIC_JUDGE_SYSTEM_PROMPT,
-          messages: [{ role: "user", content: judgePrompt }],
-          maxTokens: 300,
-          temperature: 0,
-          jsonMode: true,
-        });
-        budget.record(judgeClient.model, res.usage);
-        const judged = extractJsonFromText<{
-          verdict?: "judge_passed" | "judge_failed";
-          note?: string;
-        }>(res.text);
-        h.what!.semantic_grounding = judged.verdict ?? "unchecked";
-        h.what!.semantic_note = judged.note;
-        if (judged.verdict === "judge_failed") {
-          h.status = "unexplained";
+        try {
+          const res = await budget.guardedCall(
+            judgeClient.model,
+            SEMANTIC_JUDGE_SYSTEM_PROMPT + judgePrompt,
+            250,
+            () =>
+              judgeClient.complete({
+                system: SEMANTIC_JUDGE_SYSTEM_PROMPT,
+                messages: [{ role: "user", content: judgePrompt }],
+                maxTokens: 300,
+                temperature: 0,
+                jsonMode: true,
+              }),
+          );
+          return extractJsonFromText<{
+            verdict?: "judge_passed" | "judge_failed";
+            note?: string;
+          }>(res.text);
+        } catch (err) {
+          if (err instanceof BudgetExceededError) judgeBudgetHit = true;
+          throw err;
         }
-      } catch (err) {
-        if (err instanceof BudgetExceededError) {
+      },
+    );
+    judgeResults.forEach((result, i) => {
+      const h = explainedTargets[i]!;
+      if (!result.ok) {
+        if (
+          result.error instanceof BudgetExceededError ||
+          result.error instanceof BudgetStopped
+        ) {
           budget.markExceeded();
-          break;
         }
+        return;
       }
-    }
+      h.what!.semantic_grounding = result.value.verdict ?? "unchecked";
+      h.what!.semantic_note = result.value.note;
+      if (result.value.verdict === "judge_failed") {
+        h.status = "unexplained";
+      }
+    });
   }
 
-  // Reconcile group assignments so EVERY hunk appears in exactly one group
+  // Reconcile group assignments so EVERY hunk appears in exactly one group.
+  // Cached hunks keep the group they were explained in; same-titled groups merge.
+  const candidateGroups: ExplanationGroup[] = [
+    ...cachedGroups.map((g, i) => ({
+      id: `cg${i + 1}`,
+      title: g.info.title,
+      intent: g.info.intent,
+      order_rationale: g.info.order_rationale,
+      risk: g.info.risk,
+      hunk_ids: g.hunk_ids,
+    })),
+    ...newGroups,
+  ];
   const assigned = new Set<string>();
   const finalGroups: ExplanationGroup[] = [];
+  const groupIndexByTitle = new Map<string, number>();
 
-  for (const g of newGroups) {
+  for (const g of candidateGroups) {
     const deduped = g.hunk_ids.filter((id) => !assigned.has(id));
     if (deduped.length === 0) continue;
     for (const id of deduped) assigned.add(id);
+    const existingIdx = groupIndexByTitle.get(g.title);
+    if (existingIdx !== undefined) {
+      const target = finalGroups[existingIdx]!;
+      target.hunk_ids = [...target.hunk_ids, ...deduped];
+      if (g.risk === "high" || (g.risk === "medium" && target.risk === "low")) {
+        target.risk = g.risk;
+      }
+      continue;
+    }
+    groupIndexByTitle.set(g.title, finalGroups.length);
     finalGroups.push({
       ...g,
       id: `g${finalGroups.length + 1}`,

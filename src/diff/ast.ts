@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import type { RevisionFileReader } from "./revision.ts";
 import path from "node:path";
 
 export interface SymbolScope {
@@ -274,7 +275,19 @@ export function extractSymbolScopes(filePath: string, sourceText: string): Symbo
   return [];
 }
 
-export function extractFileScopes(cwd: string, relPath: string): SymbolScope[] {
+/**
+ * Extracts scopes for a file. Pass a `reader` to read the diff's new-side snapshot
+ * (commit/range/index) instead of the working tree.
+ */
+export function extractFileScopes(
+  cwd: string,
+  relPath: string,
+  reader?: RevisionFileReader,
+): SymbolScope[] {
+  if (reader) {
+    const text = reader.read(relPath);
+    return text === null ? [] : extractSymbolScopes(relPath, text);
+  }
   const abs = path.join(cwd, relPath);
   if (!existsSync(abs)) return [];
   try {

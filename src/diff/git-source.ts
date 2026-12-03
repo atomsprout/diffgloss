@@ -264,7 +264,8 @@ export function extractRepoDiff(
     title: `${repoName} (${range})`,
     declared_intent_ref: "none",
     base_ref: dots?.[1],
-    head_ref: dots?.[2] ?? "HEAD",
+    // `git diff A..B` → B (or HEAD when omitted); `git diff A` compares against the working tree
+    head_ref: dots ? dots[2] || "HEAD" : undefined,
     diff_args: [range],
     label: range,
   };

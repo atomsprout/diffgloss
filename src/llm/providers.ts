@@ -1,7 +1,10 @@
 import type { ProviderDialect } from "../schema/types.ts";
 import { createAuthorCliClient } from "./author-adapter.ts";
 import { estimateTokens } from "./budget.ts";
+import { flattenSystem } from "./types.ts";
 import type { LLMClient, LLMClientConfig, LLMRequest, LLMResponse } from "./types.ts";
+
+export { flattenSystem };
 
 export function extractJsonFromText<T>(raw: string): T {
   const trimmed = raw.trim();
@@ -111,13 +114,16 @@ class AnthropicClient implements LLMClient {
           model: this.model,
           max_tokens: req.maxTokens ?? 4096,
           temperature: req.temperature ?? 0,
-          system: [
-            {
-              type: "text",
-              text: req.system,
-              cache_control: { type: "ephemeral" },
-            },
-          ],
+          system: req.systemContext
+            ? [
+                { type: "text", text: req.system },
+                {
+                  type: "text",
+                  text: req.systemContext,
+                  cache_control: { type: "ephemeral" },
+                },
+              ]
+            : [{ type: "text", text: req.system }],
           messages: req.messages,
         }),
       },
@@ -134,6 +140,7 @@ class AnthropicClient implements LLMClient {
         input_tokens?: number;
         output_tokens?: number;
         cache_read_input_tokens?: number;
+        cache_creation_input_tokens?: number;
       };
     };
 
@@ -147,7 +154,12 @@ class AnthropicClient implements LLMClient {
       model: this.model,
       provider: this.provider,
       usage: {
-        inputTokens: data.usage?.input_tokens ?? 0,
+        // Anthropic's input_tokens excludes cache reads/writes; fold them back in so
+        // inputTokens is the total prompt size and cachedInputTokens the discounted part.
+        inputTokens:
+          (data.usage?.input_tokens ?? 0) +
+          (data.usage?.cache_creation_input_tokens ?? 0) +
+          (data.usage?.cache_read_input_tokens ?? 0),
         outputTokens: data.usage?.output_tokens ?? 0,
         cachedInputTokens: data.usage?.cache_read_input_tokens ?? 0,
       },
@@ -188,7 +200,7 @@ class OpenAIResponsesClient implements LLMClient {
         headers,
         body: JSON.stringify({
           model: this.model,
-          instructions: req.system,
+          instructions: flattenSystem(req),
           input: req.messages.map((m) => ({
             role: m.role,
             content: m.content,
@@ -270,7 +282,7 @@ class OpenAIChatClient implements LLMClient {
           max_tokens: req.maxTokens ?? 4096,
           ...(req.jsonMode ? { response_format: { type: "json_object" } } : {}),
           messages: [
-            { role: "system", content: req.system },
+            { role: "system", content: flattenSystem(req) },
             ...req.messages,
           ],
         }),
@@ -334,7 +346,7 @@ class GoogleGenAIClient implements LLMClient {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          systemInstruction: { parts: [{ text: req.system }] },
+          systemInstruction: { parts: [{ text: flattenSystem(req) }] },
           contents: req.messages.map((m) => ({
             role: m.role === "assistant" ? "model" : "user",
             parts: [{ text: m.content }],
@@ -392,7 +404,9 @@ export class MockLLMClient implements LLMClient {
   }
 
   async complete(req: LLMRequest): Promise<LLMResponse> {
-    const promptText = req.messages.map((m) => m.content).join("\n");
+    const promptText = [req.systemContext ?? "", ...req.messages.map((m) => m.content)].join(
+      "\n",
+    );
     const inputTokens = estimateTokens(req.system + promptText);
 
     // Handle semantic grounding judge requests

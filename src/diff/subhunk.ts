@@ -6,6 +6,7 @@ import {
   findEnclosingScope,
   type SymbolScope,
 } from "./ast.ts";
+import type { RevisionFileReader } from "./revision.ts";
 
 interface NumberedPatchLine {
   raw: string;
@@ -53,11 +54,12 @@ function resolveScopesForHunk(
   hunk: ParsedHunk,
   cwd: string | undefined,
   fileScopeCache: Map<string, SymbolScope[]>,
+  reader?: RevisionFileReader,
 ): { scopes: SymbolScope[]; lineOffset: number } {
   if (cwd) {
     let cached = fileScopeCache.get(hunk.path);
     if (!cached) {
-      cached = extractFileScopes(cwd, hunk.path);
+      cached = extractFileScopes(cwd, hunk.path, reader);
       fileScopeCache.set(hunk.path, cached);
     }
     if (cached.length > 0) {
@@ -92,13 +94,14 @@ export function splitLargeHunks(
   hunks: ParsedHunk[],
   lineThreshold = 40,
   cwd?: string,
+  reader?: RevisionFileReader,
 ): ParsedHunk[] {
   const result: ParsedHunk[] = [];
   const fileScopeCache = new Map<string, SymbolScope[]>();
 
   for (const hunk of hunks) {
     const body = parseBodyLines(hunk);
-    const { scopes } = resolveScopesForHunk(hunk, cwd, fileScopeCache);
+    const { scopes } = resolveScopesForHunk(hunk, cwd, fileScopeCache, reader);
 
     // Pick narrowest scope for the first changed new-side line to improve enclosing_symbol
     const firstChanged = body.find((l) => l.kind !== "ctx" && l.newLine !== null);

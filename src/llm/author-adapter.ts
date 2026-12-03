@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AuthorCliKind, ProviderDialect } from "../schema/types.ts";
 import { estimateTokens } from "./budget.ts";
+import { flattenSystem } from "./types.ts";
 import type { LLMClient, LLMRequest, LLMResponse } from "./types.ts";
 
 export interface DetectedAuthorClis {
@@ -153,7 +154,7 @@ export class AuthorCliLLMClient implements LLMClient {
 
   async complete(req: LLMRequest): Promise<LLMResponse> {
     const combinedPrompt = [
-      req.system,
+      flattenSystem(req),
       "",
       ...req.messages.map((m) => m.content),
       "",
