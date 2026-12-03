@@ -5,7 +5,7 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/atomsprout/diffgloss.git"
+    "url": "git+https://github.com/atomsprout/diffgloss.git"
   },
   "homepage": "https://github.com/atomsprout/diffgloss#readme",
   "bugs": {
@@ -24,7 +24,7 @@
   ],
   "type": "module",
   "bin": {
-    "diffgloss": "./dist/cli.js"
+    "diffgloss": "dist/cli.js"
   },
   "exports": {
     ".": {
