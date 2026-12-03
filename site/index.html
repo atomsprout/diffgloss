@@ -222,7 +222,7 @@
                 <span>NSIS · -setup.exe</span>
               </a>
             </div>
-            <div class="dl-brew">Or with Homebrew: <code>brew install --cask atomsprout/tap/diffgloss-desktop</code> · CLI: <code>brew install atomsprout/tap/diffgloss</code></div>
+            <div class="dl-brew">Or with Homebrew: <code>brew install --cask atomsprout/tap/diffgloss-desktop</code> · CLI: <code>brew install atomsprout/tap/diffgloss</code> or <code>npm install -g diffgloss</code></div>
           </div>
         </div>
 
@@ -406,7 +406,7 @@
           <span class="eyebrow">VERIFIED ON LIVE MODELS</span>
           <h2>12-Case Multi-Language Golden Eval</h2>
           <p>Tested across TypeScript, Python, Go, Rust, SQL migrations, GitHub Actions CI, React UI, leaked private keys, cross-file moves, nested classes, and SQL injection.</p>
-          <div class="bench-cmd mono">node dist/cli.js eval --provider deepseek --model deepseek-chat</div>
+          <div class="bench-cmd mono">diffgloss eval --provider deepseek --model deepseek-chat</div>
         </div>
         <div class="bench-metrics">
           <div class="metric-box">
@@ -465,16 +465,19 @@ open src-tauri/target/release/bundle/macos/Diffgloss.app</code></pre>
         <div class="cmd-card">
           <div class="cmd-head">
             <span>2. Dual-Role CLI, Line Auditor &amp; Browser Workbench</span>
-            <button class="copy-btn" data-copy="node dist/cli.js explain main..HEAD --explainer-mode author_cli --audit --review --serve">Copy</button>
+            <button class="copy-btn" data-copy="npm install -g diffgloss">Copy</button>
           </div>
-          <pre><code># Launch zero-env-var local browser workbench (configure Role A &amp; B in-page)
-node dist/cli.js ui
+          <pre><code># Install the CLI (Node 20+) — or: brew install atomsprout/tap/diffgloss
+npm install -g diffgloss
+
+# Launch zero-env-var local browser workbench (configure Role A &amp; B in-page)
+diffgloss ui
 
 # Dual-role CLI: Author Agent (Codex/Claude) explains -&gt; Independent Line Auditor checks every line
-node dist/cli.js explain main..HEAD --explainer-mode author_cli --audit --review --serve
+diffgloss explain main..HEAD --explainer-mode author_cli --audit --review --serve
 
 # Enforce zero unexplained hunks in CI (exit code 2 on violation)
-node dist/cli.js validate .diffgloss/ledger.json --max-unexplained 0</code></pre>
+diffgloss validate .diffgloss/ledger.json --max-unexplained 0</code></pre>
         </div>
       </div>
     </div>
