@@ -176,6 +176,13 @@ stateDiagram-v2
 
 ## 快速上手
 
+### 通过 npm 安装（任意系统，Node.js ≥ 20）
+
+```bash
+npm install -g diffgloss
+diffgloss ui        # 或：npx diffgloss ui
+```
+
 ### 通过 Homebrew 安装（macOS）
 
 ```bash

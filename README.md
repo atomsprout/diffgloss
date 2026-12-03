@@ -180,6 +180,13 @@ Run `--serve` or open any generated `.diffgloss/report.html` offline (zero exter
 
 ## Quick Start
 
+### Install with npm (any OS, Node.js ≥ 20)
+
+```bash
+npm install -g diffgloss
+diffgloss ui        # or: npx diffgloss ui
+```
+
 ### Install with Homebrew (macOS)
 
 ```bash
