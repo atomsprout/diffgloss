@@ -1,6 +1,6 @@
 {
   "name": "diffgloss-desktop",
-  "version": "0.3.4",
+  "version": "0.5.0",
   "private": true,
   "description": "Native macOS & Windows Tauri v2 desktop wrapper for Diffgloss.",
   "scripts": {
