@@ -13,7 +13,8 @@ const DEFAULT_PRICE: ModelPricePerMillion = {
  *
  * Anthropic rows: first-party API list prices (as of 2026-11). Where a cache-read price is
  * not published per model, it is taken as 0.1x input. Bedrock/Vertex pricing may differ.
- * Non-Anthropic rows are approximate and not re-verified; adjust if you rely on them.
+ * OpenAI / Gemini / DeepSeek rows: official pricing pages read 2026-12-02. Unknown ids in a
+ * known family fall back to a deliberately high price so the budget cap errs on the safe side.
  */
 const MODEL_PRICING: Array<[RegExp, ModelPricePerMillion]> = [
   // Claude Fable / Mythos
@@ -34,12 +35,50 @@ const MODEL_PRICING: Array<[RegExp, ModelPricePerMillion]> = [
   [/claude-haiku-4-5/i, { input: 1.0, output: 5.0, cachedInput: 0.1 }],
   [/claude-3-5-haiku|claude-haiku-3-5/i, { input: 0.8, output: 4.0, cachedInput: 0.08 }],
   [/claude.*haiku/i, { input: 1.0, output: 5.0, cachedInput: 0.1 }],
-  // Other providers (approximate)
-  [/gpt-5.*mini|o4-mini|gpt-4o-mini/i, { input: 0.25, output: 2.0, cachedInput: 0.05 }],
-  [/gpt-5|gpt-4\.1|gpt-4o|o3/i, { input: 2.5, output: 10.0, cachedInput: 0.625 }],
-  [/gemini.*flash/i, { input: 0.15, output: 0.6, cachedInput: 0.04 }],
-  [/gemini.*pro/i, { input: 1.25, output: 10.0, cachedInput: 0.31 }],
-  [/deepseek/i, { input: 0.27, output: 1.1, cachedInput: 0.07 }],
+  // OpenAI (developers.openai.com/api/docs/pricing, Standard tier, <=272K context, 2026-12).
+  // Pro models list no cached-input price, so cached input is billed at full input rate.
+  [/gpt-5\.[45]-pro/i, { input: 30.0, output: 180.0, cachedInput: 30.0 }],
+  [/gpt-5\.2-pro/i, { input: 21.0, output: 168.0, cachedInput: 21.0 }],
+  [/gpt-5-pro/i, { input: 15.0, output: 120.0, cachedInput: 15.0 }],
+  [/o3-pro/i, { input: 20.0, output: 80.0, cachedInput: 20.0 }],
+  [/gpt-6\.2-astra/i, { input: 8.0, output: 40.0, cachedInput: 0.4 }],
+  [/gpt-6\.1-terra/i, { input: 1.0, output: 5.0, cachedInput: 0.05 }],
+  [/gpt-6(\.\d+)?-luna/i, { input: 0.1, output: 0.5, cachedInput: 0.01 }],
+  [/gpt-6(\.\d+)?-sol/i, { input: 2.0, output: 10.0, cachedInput: 0.2 }],
+  [/gpt-6/i, { input: 10.0, output: 50.0, cachedInput: 1.0 }], // gpt-6-astra; unknown gpt-6.x
+  [/gpt-5\.6-sol/i, { input: 5.0, output: 30.0, cachedInput: 0.5 }],
+  [/gpt-5\.6-terra/i, { input: 2.0, output: 12.0, cachedInput: 0.2 }],
+  [/gpt-5\.6-luna/i, { input: 0.2, output: 1.2, cachedInput: 0.02 }],
+  [/gpt-5\.5/i, { input: 5.0, output: 30.0, cachedInput: 0.5 }],
+  [/gpt-5\.4-mini/i, { input: 0.75, output: 4.5, cachedInput: 0.075 }],
+  [/gpt-5\.4-nano/i, { input: 0.2, output: 1.25, cachedInput: 0.02 }],
+  [/gpt-5\.4/i, { input: 2.5, output: 15.0, cachedInput: 0.25 }],
+  [/gpt-5\.2/i, { input: 1.75, output: 14.0, cachedInput: 0.175 }],
+  [/gpt-5-nano/i, { input: 0.05, output: 0.4, cachedInput: 0.005 }],
+  [/gpt-5-mini/i, { input: 0.25, output: 2.0, cachedInput: 0.025 }],
+  [/gpt-5(\.1)?(?![.\d])/i, { input: 1.25, output: 10.0, cachedInput: 0.125 }],
+  [/gpt-5/i, { input: 5.0, output: 30.0, cachedInput: 0.5 }], // unknown gpt-5.x
+  [/gpt-4\.1-mini/i, { input: 0.4, output: 1.6, cachedInput: 0.1 }],
+  [/gpt-4\.1/i, { input: 2.0, output: 8.0, cachedInput: 0.5 }],
+  [/gpt-4o-mini/i, { input: 0.15, output: 0.6, cachedInput: 0.075 }],
+  [/gpt-4o/i, { input: 2.5, output: 10.0, cachedInput: 1.25 }],
+  // o4-mini is no longer listed; priced as o3 (an upper bound)
+  [/(^|[^a-z0-9])o(3|4-mini)(?![\w.])/i, { input: 2.0, output: 8.0, cachedInput: 0.5 }],
+  // Google Gemini (aistudio.google.com/docs/pricing, Paid Standard tier, <=200K prompts).
+  [/gemini-4-(carbon|argon)/i, { input: 4.0, output: 20.0, cachedInput: 0.2 }],
+  [/gemini-4-neon/i, { input: 3.0, output: 15.0, cachedInput: 0.15 }],
+  [/gemini-4-hydrogen/i, { input: 1.5, output: 7.5, cachedInput: 0.075 }],
+  [/gemini-4/i, { input: 4.0, output: 20.0, cachedInput: 0.2 }],
+  // 3.6/3.8 Flash: $0.75/$3.75 through 2026-12-31; the 2027 rate is used (conservative)
+  [/gemini-3\.[68]-flash/i, { input: 1.5, output: 7.5, cachedInput: 0.15 }],
+  [/gemini-3\.1-flash-lite/i, { input: 0.25, output: 1.5, cachedInput: 0.025 }],
+  [/gemini-2\.5-flash-lite/i, { input: 0.1, output: 0.4, cachedInput: 0.01 }],
+  [/gemini.*flash/i, { input: 0.5, output: 3.0, cachedInput: 0.05 }],
+  [/gemini.*pro/i, { input: 2.0, output: 12.0, cachedInput: 0.2 }],
+  // DeepSeek (api-docs.deepseek.com/quick_start/pricing): peak-hour rates (conservative).
+  [/deepseek.*flash/i, { input: 0.3, output: 1.2, cachedInput: 0.006 }],
+  // deepseek-v4-pro; legacy ids (deepseek-chat / deepseek-reasoner) are not listed any more
+  [/deepseek/i, { input: 1.32, output: 3.96, cachedInput: 0.044 }],
   [/mock/i, { input: 0.0, output: 0.0, cachedInput: 0.0 }],
 ];
 

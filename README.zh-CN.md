@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="https://atomsprout.com/diffgloss/"><img src="https://img.shields.io/badge/website-atomsprout.com%2Fdiffgloss-d97706.svg" alt="GitHub Pages" /></a>
-  <a href="https://github.com/atomsprout/diffgloss/releases/tag/v0.3.2"><img src="https://img.shields.io/badge/desktop-macOS%20%26%20Windows%20v0.3.2-c2410c.svg" alt="Desktop v0.3.2" /></a>
+  <a href="https://github.com/atomsprout/diffgloss/releases/tag/v0.3.3"><img src="https://img.shields.io/badge/desktop-macOS%20%26%20Windows%20v0.3.3-c2410c.svg" alt="Desktop v0.3.3" /></a>
   <a href="https://github.com/atomsprout/diffgloss/actions/workflows/ci.yml"><img src="https://github.com/atomsprout/diffgloss/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/license-Apache--2.0-15803d.svg" alt="License: Apache-2.0" />
   <img src="https://img.shields.io/badge/runtime-Node%2020%2B%20%7C%20Bun%201.2%2B-0f766e.svg" alt="Runtime: Node 20+ | Bun 1.2+" />
@@ -17,16 +17,16 @@
 <p align="center">
   <strong><a href="https://atomsprout.com/diffgloss/">✦ 访问 3D 交互式官网与在线演示 ↗</a></strong>
   &nbsp;·&nbsp;
-  <strong><a href="https://github.com/atomsprout/diffgloss/releases/tag/v0.3.2">⬇ 下载原生桌面应用（macOS / Windows）</a></strong>
+  <strong><a href="https://github.com/atomsprout/diffgloss/releases/tag/v0.3.3">⬇ 下载原生桌面应用（macOS / Windows）</a></strong>
   &nbsp;·&nbsp;
   <a href="./README.md">English</a> | <strong>简体中文</strong>
 </p>
 
-| 平台 | 原生桌面安装包（v0.3.2 · 免装 Node/Bun） |
+| 平台 | 原生桌面安装包（v0.3.3 · 免装 Node/Bun） |
 |---|---|
-| **macOS Apple Silicon (M1–M4)** | [`Diffgloss_0.3.2_aarch64.dmg`](https://github.com/atomsprout/diffgloss/releases/download/v0.3.2/Diffgloss_0.3.2_aarch64.dmg) |
-| **macOS Intel (x86_64)** | [`Diffgloss_0.3.2_x64.dmg`](https://github.com/atomsprout/diffgloss/releases/download/v0.3.2/Diffgloss_0.3.2_x64.dmg) |
-| **Windows x64** | [`Diffgloss_0.3.2_x64-setup.exe`](https://github.com/atomsprout/diffgloss/releases/download/v0.3.2/Diffgloss_0.3.2_x64-setup.exe) · [`Diffgloss_0.3.2_x64_en-US.msi`](https://github.com/atomsprout/diffgloss/releases/download/v0.3.2/Diffgloss_0.3.2_x64_en-US.msi) |
+| **macOS Apple Silicon (M1–M4)** | [`Diffgloss_0.3.3_aarch64.dmg`](https://github.com/atomsprout/diffgloss/releases/download/v0.3.3/Diffgloss_0.3.3_aarch64.dmg) |
+| **macOS Intel (x86_64)** | [`Diffgloss_0.3.3_x64.dmg`](https://github.com/atomsprout/diffgloss/releases/download/v0.3.3/Diffgloss_0.3.3_x64.dmg) |
+| **Windows x64** | [`Diffgloss_0.3.3_x64-setup.exe`](https://github.com/atomsprout/diffgloss/releases/download/v0.3.3/Diffgloss_0.3.3_x64-setup.exe) · [`Diffgloss_0.3.3_x64_en-US.msi`](https://github.com/atomsprout/diffgloss/releases/download/v0.3.3/Diffgloss_0.3.3_x64_en-US.msi) |
 
 ---
 
@@ -217,6 +217,12 @@ DEEPSEEK_API_KEY=... node dist/cli.js explain main..HEAD \
   --serve
 ```
 
+`diffgloss.yaml` 中的调优项：
+
+- `max_concurrency`（默认 `4`）：每个阶段（解释、引用修复、语义裁判、逐行审计、发现验证）同时发出的 LLM 调用数。服务商限流时调低即可；本地作者 CLI 模式始终逐个调用。
+- `budget_usd`：硬性预算上限。进行中的调用会先预留预估费用，并发调用合起来也不会超支。
+- 仓库规则与声明意图作为可缓存的共享前缀发送；解释、分组和裁判结论缓存在 `.diffgloss/cache`（自动清理），未改动的 diff 重跑几乎不花钱。
+
 ### 3. 反问裁决、SARIF 互通、CI 门禁与 MCP 服务器
 
 ```bash
@@ -250,7 +256,7 @@ node dist/cli.js hooks init --strict
 
 ```bash
 bun run typecheck   # 严格 TypeScript 类型检查（erasableSyntaxOnly）— 0 错误
-bun test            # 31 项单元与集成测试（124 个断言）
+bun test            # 51 项单元与集成测试（218 个断言）
 node dist/cli.js eval
 DEEPSEEK_API_KEY=... node dist/cli.js eval --provider deepseek --model deepseek-chat
 ```

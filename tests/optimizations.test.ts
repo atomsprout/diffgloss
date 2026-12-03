@@ -524,6 +524,21 @@ describe("model pricing", () => {
     expect(getModelPricing("claude-haiku-5-5").input).toBe(0.1);
     expect(getModelPricing("claude-fable-5-2").output).toBe(40);
   });
+
+  it("orders OpenAI / Gemini / DeepSeek variants before their base models", () => {
+    expect(getModelPricing("gpt-5.4-pro").input).toBe(30);
+    expect(getModelPricing("gpt-5.4-mini").input).toBe(0.75);
+    expect(getModelPricing("gpt-5.4").input).toBe(2.5);
+    expect(getModelPricing("gpt-5-mini").output).toBe(2);
+    expect(getModelPricing("gpt-5-2025-08-07").input).toBe(1.25);
+    expect(getModelPricing("gpt-4o-mini").input).toBe(0.15);
+    expect(getModelPricing("o3-pro").input).toBe(20);
+    expect(getModelPricing("gemini-2.5-flash-lite").input).toBe(0.1);
+    expect(getModelPricing("gemini-3.1-pro-preview").output).toBe(12);
+    expect(getModelPricing("deepseek-flash").output).toBe(1.2);
+    // Unknown ids in a known family price high so the budget cap stays safe
+    expect(getModelPricing("gpt-5.3").input).toBe(5);
+  });
 });
 
 describe("HTML report client script", () => {
