@@ -1,10 +1,22 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DEFAULT_CONFIG } from "../src/config/loader.ts";
 import { HunkContextCollector } from "../src/diff/context.ts";
+import {
+  defaultGoldenCasesPath,
+  getEmbeddedGoldenCases,
+  runGoldenEvalSuite,
+} from "../src/eval/harness.ts";
 import { inferNewSide, RevisionFileReader } from "../src/diff/revision.ts";
 import { BudgetExceededError, BudgetTracker, getModelPricing } from "../src/llm/budget.ts";
 import { mapWithConcurrency } from "../src/llm/concurrency.ts";
@@ -545,6 +557,26 @@ describe("HTML report client script", () => {
   it("is syntactically valid JavaScript in both modes", () => {
     for (const live of [true, false]) {
       expect(() => new Function(renderClientScript(live))).not.toThrow();
+    }
+  });
+});
+
+describe("golden eval in standalone builds", () => {
+  it("runs from embedded cases when no cases file is on disk", async () => {
+    const g = globalThis as Record<string, unknown>;
+    const cases = JSON.parse(
+      readFileSync(defaultGoldenCasesPath(path.resolve(import.meta.dirname, "..")), "utf8"),
+    ) as unknown[];
+    expect(getEmbeddedGoldenCases()).toBeUndefined();
+    g.__DIFFGLOSS_EMBEDDED_GOLDEN_CASES__ = cases;
+    try {
+      const embedded = getEmbeddedGoldenCases();
+      expect(embedded).toHaveLength(cases.length);
+      const report = await runGoldenEvalSuite(embedded!, tmp("dg-eval-"), { limit: 2 });
+      expect(report.total_cases).toBe(2);
+      expect(report.passed_cases).toBe(2);
+    } finally {
+      delete g.__DIFFGLOSS_EMBEDDED_GOLDEN_CASES__;
     }
   });
 });

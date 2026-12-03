@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 const hostTuple = execFileSync("rustc", ["-vV"], { encoding: "utf8" })
@@ -18,11 +18,27 @@ mkdirSync(binDir, { recursive: true });
 
 const ext = hostTuple.includes("windows") ? ".exe" : "";
 const outfile = path.join(binDir, `diffgloss-engine-${hostTuple}${ext}`);
-const entry = path.join(rootDir, "src", "cli.ts");
+// A single-file binary has no repo checkout next to it, so generate an entry that embeds the
+// golden eval cases (for `diffgloss-engine eval`) before loading the CLI. Module evaluation
+// follows import order, so the global is set before cli.ts runs main().
+const genDir = path.join(rootDir, "desktop", ".sidecar-entry");
+mkdirSync(genDir, { recursive: true });
+writeFileSync(
+  path.join(genDir, "embed-golden-cases.ts"),
+  `import cases from "../../evals/golden/cases.json" with { type: "json" };
+(globalThis as Record<string, unknown>).__DIFFGLOSS_EMBEDDED_GOLDEN_CASES__ = cases;
+`,
+);
+const entry = path.join(genDir, "entry.ts");
+writeFileSync(entry, `import "./embed-golden-cases.ts";\nimport "../../src/cli.ts";\n`);
 
 console.log(`Compiling Diffgloss sidecar for ${hostTuple} -> ${outfile}`);
-execFileSync("bun", ["build", "--compile", entry, "--outfile", outfile], {
-  cwd: rootDir,
-  stdio: "inherit",
-});
+try {
+  execFileSync("bun", ["build", "--compile", entry, "--outfile", outfile], {
+    cwd: rootDir,
+    stdio: "inherit",
+  });
+} finally {
+  rmSync(genDir, { recursive: true, force: true });
+}
 console.log("Sidecar build complete.");

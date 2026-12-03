@@ -1,13 +1,17 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { discoverRuleDocs, loadConfig } from "./config/loader.ts";
 import {
   extractRepoDiff,
   resolveGitTopLevel,
 } from "./diff/git-source.ts";
-import { defaultGoldenCasesPath, runGoldenEvalSuite } from "./eval/harness.ts";
+import {
+  defaultGoldenCasesPath,
+  getEmbeddedGoldenCases,
+  runGoldenEvalSuite,
+} from "./eval/harness.ts";
 import {
   exportRdjsonl,
   exportSarifReport,
@@ -643,16 +647,20 @@ function runHooks(args: string[]): void {
 
 async function runEval(args: string[]): Promise<void> {
   const cwd = process.cwd();
-  const casesPath =
-    getFlagValue(args, "--cases") ??
-    defaultGoldenCasesPath(path.resolve(import.meta.dirname, ".."));
+  const explicitCases = getFlagValue(args, "--cases");
+  const defaultCasesPath = defaultGoldenCasesPath(path.resolve(import.meta.dirname, ".."));
+  // Standalone builds (desktop sidecar) carry the golden cases embedded instead of on disk
+  const embeddedCases = getEmbeddedGoldenCases();
+  const casesSource =
+    explicitCases ??
+    (!existsSync(defaultCasesPath) && embeddedCases ? embeddedCases : defaultCasesPath);
   const provider = (getFlagValue(args, "--provider") as ProviderDialect | undefined) ?? "mock";
   const model = getFlagValue(args, "--model");
   const baseUrl = getFlagValue(args, "--base-url");
   const limitRaw = getFlagValue(args, "--limit");
   const runJudge = args.includes("--judge");
 
-  const report = await runGoldenEvalSuite(casesPath, cwd, {
+  const report = await runGoldenEvalSuite(casesSource, cwd, {
     provider,
     model,
     baseUrl,

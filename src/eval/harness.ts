@@ -58,14 +58,26 @@ export interface EvalSuiteOptions {
   limit?: number;
 }
 
+const EMBEDDED_CASES_GLOBAL = "__DIFFGLOSS_EMBEDDED_GOLDEN_CASES__";
+
+/**
+ * Golden cases bundled into a standalone build (the desktop sidecar's generated entry sets
+ * this global before loading the CLI), or undefined when running from a source checkout.
+ */
+export function getEmbeddedGoldenCases(): GoldenEvalCase[] | undefined {
+  const value = (globalThis as Record<string, unknown>)[EMBEDDED_CASES_GLOBAL];
+  return Array.isArray(value) ? (value as GoldenEvalCase[]) : undefined;
+}
+
 export async function runGoldenEvalSuite(
-  casesFilePath: string,
+  casesSource: string | GoldenEvalCase[],
   cwd: string,
   options: EvalSuiteOptions = {},
 ): Promise<EvalSuiteReport> {
-  const allCases = JSON.parse(
-    readFileSync(casesFilePath, "utf8"),
-  ) as GoldenEvalCase[];
+  const allCases =
+    typeof casesSource === "string"
+      ? (JSON.parse(readFileSync(casesSource, "utf8")) as GoldenEvalCase[])
+      : casesSource;
   const cases =
     options.limit && options.limit > 0
       ? allCases.slice(0, options.limit)
