@@ -180,7 +180,17 @@ Run `--serve` or open any generated `.diffgloss/report.html` offline (zero exter
 
 ## Quick Start
 
-### Install & Build
+### Install with Homebrew (macOS)
+
+```bash
+brew tap atomsprout/tap
+brew install atomsprout/tap/diffgloss                  # CLI: diffgloss (runs on Homebrew's node)
+brew install --cask atomsprout/tap/diffgloss-desktop   # Desktop app (Apple silicon & Intel)
+```
+
+If Homebrew reports an untrusted tap, run `brew trust atomsprout/tap` and retry. The desktop app is not yet notarized: on first launch, allow it under System Settings → Privacy & Security → **Open Anyway**.
+
+### Install & Build from Source
 
 ```bash
 git clone https://github.com/atomsprout/diffgloss.git

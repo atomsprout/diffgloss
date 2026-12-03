@@ -845,6 +845,17 @@ body {
   color: var(--muted);
   margin-bottom: 10px;
 }
+.dl-brew {
+  margin-top: 10px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.dl-brew code {
+  font-family: var(--font-mono);
+  color: var(--text);
+  word-break: break-all;
+}
 .dl-buttons {
   display: grid;
   grid-template-columns: repeat(3, 1fr);

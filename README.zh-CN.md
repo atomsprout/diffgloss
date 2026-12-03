@@ -176,7 +176,17 @@ stateDiagram-v2
 
 ## 快速上手
 
-### 安装与构建
+### 通过 Homebrew 安装（macOS）
+
+```bash
+brew tap atomsprout/tap
+brew install atomsprout/tap/diffgloss                  # 命令行工具 diffgloss（使用 Homebrew 的 node 运行）
+brew install --cask atomsprout/tap/diffgloss-desktop   # 桌面应用（Apple 芯片与 Intel）
+```
+
+如果 Homebrew 提示 tap 未受信任，先运行 `brew trust atomsprout/tap` 再重试。桌面应用尚未公证：首次启动时到「系统设置 → 隐私与安全性」中点击「仍要打开」。
+
+### 从源码安装与构建
 
 ```bash
 git clone https://github.com/atomsprout/diffgloss.git
