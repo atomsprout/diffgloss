@@ -8,13 +8,33 @@ const DEFAULT_PRICE: ModelPricePerMillion = {
 };
 
 /**
- * Conservative USD per 1M token pricing table used for pre-run dry-run estimates
- * and runtime hard budget enforcement.
+ * USD per 1M token pricing used for pre-run dry-run estimates and runtime hard budget
+ * enforcement. First match wins, so specific model ids precede family fallbacks.
+ *
+ * Anthropic rows: first-party API list prices (as of 2026-11). Where a cache-read price is
+ * not published per model, it is taken as 0.1x input. Bedrock/Vertex pricing may differ.
+ * Non-Anthropic rows are approximate and not re-verified; adjust if you rely on them.
  */
 const MODEL_PRICING: Array<[RegExp, ModelPricePerMillion]> = [
-  [/claude.*opus/i, { input: 15.0, output: 75.0, cachedInput: 1.5 }],
+  // Claude Fable / Mythos
+  [/claude-(fable|mythos)-5-2/i, { input: 8.0, output: 40.0, cachedInput: 0.2 }],
+  [/claude-(fable|mythos)/i, { input: 10.0, output: 50.0, cachedInput: 1.0 }],
+  // Claude Opus
+  [/claude-opus-5-5/i, { input: 4.0, output: 20.0, cachedInput: 0.2 }],
+  [/claude-opus-(5|4-[5-9])(?![0-9])/i, { input: 5.0, output: 25.0, cachedInput: 0.5 }],
+  // Opus 4.0 / 4.1 / 3 (e.g. claude-opus-4-20250514, claude-opus-4-1, claude-3-opus-20240229)
+  [/claude-opus-4-(0|1|20\d{6})(?![0-9])|claude-3-opus/i, { input: 15.0, output: 75.0, cachedInput: 1.5 }],
+  [/claude.*opus/i, { input: 5.0, output: 25.0, cachedInput: 0.5 }],
+  // Claude Sonnet
+  [/claude-sonnet-5-5/i, { input: 2.0, output: 10.0, cachedInput: 0.1 }],
+  [/claude-sonnet-5(?![0-9-])|claude-sonnet-5-[0-4](?![0-9])/i, { input: 2.0, output: 10.0, cachedInput: 0.2 }],
   [/claude.*sonnet/i, { input: 3.0, output: 15.0, cachedInput: 0.3 }],
-  [/claude.*haiku/i, { input: 0.8, output: 4.0, cachedInput: 0.08 }],
+  // Claude Haiku (Haiku 5.5: prompts <=100K tokens; larger prompts cost 5x)
+  [/claude-haiku-5-5/i, { input: 0.1, output: 0.5, cachedInput: 0.01 }],
+  [/claude-haiku-4-5/i, { input: 1.0, output: 5.0, cachedInput: 0.1 }],
+  [/claude-3-5-haiku|claude-haiku-3-5/i, { input: 0.8, output: 4.0, cachedInput: 0.08 }],
+  [/claude.*haiku/i, { input: 1.0, output: 5.0, cachedInput: 0.1 }],
+  // Other providers (approximate)
   [/gpt-5.*mini|o4-mini|gpt-4o-mini/i, { input: 0.25, output: 2.0, cachedInput: 0.05 }],
   [/gpt-5|gpt-4\.1|gpt-4o|o3/i, { input: 2.5, output: 10.0, cachedInput: 0.625 }],
   [/gemini.*flash/i, { input: 0.15, output: 0.6, cachedInput: 0.04 }],

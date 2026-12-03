@@ -25,34 +25,74 @@ export function extractJsonFromText<T>(raw: string): T {
   }
 }
 
-async function fetchWithRetry(
+const RETRYABLE_STATUS = new Set([408, 409, 425, 429]);
+const MAX_RETRY_AFTER_MS = 60_000;
+
+export interface RetryOptions {
+  maxRetries?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  /** Injectable for tests. */
+  sleep?: (ms: number) => Promise<void>;
+  random?: () => number;
+}
+
+/** Parses Retry-After (delta-seconds or HTTP-date) / retry-after-ms into milliseconds. */
+export function parseRetryAfterMs(headers: Headers, now = Date.now()): number | undefined {
+  const ms = headers.get("retry-after-ms");
+  if (ms && Number.isFinite(Number(ms))) return Math.max(0, Number(ms));
+  const raw = headers.get("retry-after");
+  if (!raw) return undefined;
+  const secs = Number(raw);
+  if (Number.isFinite(secs)) return Math.max(0, secs * 1000);
+  const date = Date.parse(raw);
+  return Number.isNaN(date) ? undefined : Math.max(0, date - now);
+}
+
+/**
+ * fetch with per-attempt timeout and retries on network errors, 5xx and rate limits.
+ * Honors the server's Retry-After when present; otherwise exponential backoff with full
+ * jitter so concurrent callers do not retry in lockstep.
+ */
+export async function fetchWithRetry(
   url: string,
   init: RequestInit,
   timeoutMs = 120_000,
-  maxRetries = 2,
+  options: RetryOptions = {},
 ): Promise<Response> {
+  const maxRetries = options.maxRetries ?? 4;
+  const baseDelayMs = options.baseDelayMs ?? 500;
+  const maxDelayMs = options.maxDelayMs ?? 20_000;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const random = options.random ?? Math.random;
+  const backoff = (attempt: number) =>
+    Math.round(random() * Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt + 1)));
+
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let res: Response;
     try {
-      const res = await fetch(url, { ...init, signal: controller.signal });
-      clearTimeout(timer);
-      if (
-        res.ok ||
-        (res.status < 500 && res.status !== 429) ||
-        attempt === maxRetries
-      ) {
-        return res;
-      }
-      const backoffMs = 500 * 2 ** attempt;
-      await new Promise((r) => setTimeout(r, backoffMs));
+      res = await fetch(url, { ...init, signal: controller.signal });
     } catch (err) {
       clearTimeout(timer);
       lastError = err;
       if (attempt === maxRetries) throw err;
-      await new Promise((r) => setTimeout(r, 500 * 2 ** attempt));
+      await sleep(backoff(attempt));
+      continue;
     }
+    clearTimeout(timer);
+
+    const retryable = res.status >= 500 || RETRYABLE_STATUS.has(res.status);
+    if (res.ok || !retryable || attempt === maxRetries) return res;
+
+    const hinted = parseRetryAfterMs(res.headers);
+    // Drain the body so the connection can be reused
+    await res.body?.cancel().catch(() => undefined);
+    await sleep(
+      hinted !== undefined ? Math.min(hinted, MAX_RETRY_AFTER_MS) : backoff(attempt),
+    );
   }
   throw lastError;
 }

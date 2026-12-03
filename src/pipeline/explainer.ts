@@ -28,7 +28,13 @@ import type {
   WhySource,
 } from "../schema/types.ts";
 import { computeCoverage, verifyHunkCitations } from "../schema/validate.ts";
-import { type CachedGroupInfo, computeHunkCacheKey, HunkResultCache } from "./cache.ts";
+import {
+  type CachedGroupInfo,
+  type CachedHunkEntry,
+  type CachedJudgeVerdict as JudgeVerdict,
+  computeHunkCacheKey,
+  HunkResultCache,
+} from "./cache.ts";
 import { attachFindingsToHunks } from "./integrity.ts";
 
 const EXPLAINER_SYSTEM_PROMPT = `You are Diffgloss, an evidence-first code change explainer.
@@ -333,13 +339,26 @@ export async function explainLedger(
       explainerKey,
     });
   const uncachedTargets: HunkRecord[] = [];
+  const cachedEntries = new Map<string, CachedHunkEntry>();
+  const judgedFromCache = new Set<string>();
   const cachedGroups: Array<{ info: CachedGroupInfo; hunk_ids: string[] }> = [];
   for (const h of targets) {
     if (cache) {
       const hit = cache.get(cacheKeyFor(h));
       if (hit && hit.what?.citations_valid) {
         h.status = hit.status;
-        h.what = hit.what;
+        h.what = { ...hit.what };
+        cachedEntries.set(h.id, hit);
+        // Reuse a stored judge verdict unless this run judges with a different model
+        if (hit.judge && (!judgeClient || hit.judge.model === judgeClient.model)) {
+          h.what.semantic_grounding = hit.judge.verdict;
+          h.what.semantic_note = hit.judge.note;
+          if (hit.judge.verdict === "judge_failed") h.status = "unexplained";
+          judgedFromCache.add(h.id);
+        } else if (judgeClient) {
+          h.what.semantic_grounding = "unchecked";
+          h.what.semantic_note = undefined;
+        }
         if (hit.why) h.why = hit.why;
         h.explainer_meta = {
           ...(hit.explainer_meta ?? { mode: explainerMode, adapter: explainer.provider }),
@@ -429,7 +448,9 @@ export async function explainLedger(
 
   const failedBatches: Array<{ batch: HunkRecord[]; error: unknown }> = [];
   let succeededBatches = 0;
-  const invalidForRepair: Array<{ hunk: HunkRecord; errors: string[] }> = [];
+  const invalidForRepair: Array<{ hunk: HunkRecord; errors: string[]; batchIndex: number }> =
+    [];
+  let applyingBatch = 0;
 
   const applyHunkItem = (item: LLMExplainerHunk): void => {
     const hunk = hunkMap.get(item.id);
@@ -455,7 +476,7 @@ export async function explainLedger(
       hunk.what.citations_valid = check.valid;
       if (!check.valid) {
         hunk.what.citation_errors = check.errors;
-        invalidForRepair.push({ hunk, errors: check.errors });
+        invalidForRepair.push({ hunk, errors: check.errors, batchIndex: applyingBatch });
       }
 
       // Preserve stronger provenance (e.g. write-time hook or transcript) if already attached
@@ -526,6 +547,7 @@ export async function explainLedger(
 
   batchResults.forEach((result, i) => {
     const batch = batches[i]!;
+    applyingBatch = i;
     if (!result.ok) {
       if (
         !(result.error instanceof BudgetExceededError) &&
@@ -596,36 +618,58 @@ export async function explainLedger(
   }
 
   // ---- Stage B: targeted repair pass for hunks that failed mechanical citation checks ----
+  // One repair call per explainer batch (not per hunk): fewer round-trips, shared overhead.
+  const repairGroups: Array<typeof invalidForRepair> = [];
+  for (const broken of invalidForRepair) {
+    const last = repairGroups[repairGroups.length - 1];
+    if (last && last[0]!.batchIndex === broken.batchIndex) last.push(broken);
+    else repairGroups.push([broken]);
+  }
+
+  type RepairItem = { id?: string; what_text?: string; citations?: Citation[] };
   let repairBudgetHit = false;
-  const repairResults = await mapWithConcurrency(
-    invalidForRepair,
+  const repairGroupResults = await mapWithConcurrency(
+    repairGroups,
     concurrency,
-    async (broken) => {
+    async (group): Promise<Map<string, RepairItem>> => {
       if (repairBudgetHit) throw new BudgetStopped();
-      const repairPrompt = `Fix the citations/symbols for hunk ${broken.hunk.id} (${broken.hunk.path}).
+      const sections = group.map(
+        (broken) => `### Hunk ${broken.hunk.id} (${broken.hunk.path})
 Validation errors:
 ${broken.errors.map((e) => `- ${e}`).join("\n")}
-
 Allowed ranges: old_range=${JSON.stringify(broken.hunk.old_range)}, new_range=${JSON.stringify(broken.hunk.new_range)}.
 Patch:
-${broken.hunk.patch}
+${broken.hunk.patch}`,
+      );
+      const repairPrompt = `Fix the citations/symbols for the following ${group.length} hunk(s). Cite only lines inside each hunk's allowed ranges and only backtick identifiers that appear verbatim in its patch.
 
-Return JSON: {"what_text": "...", "citations": [{"path": "${broken.hunk.path}", "lines": [start, end], "side": "new" | "old"}]}`;
+${sections.join("\n\n")}
+
+Return JSON: {"hunks": [{"id": "h_...", "what_text": "...", "citations": [{"path": "...", "lines": [start, end], "side": "new" | "old"}]}]}`;
       try {
         const res = await budget.guardedCall(
           explainer.model,
           EXPLAINER_SYSTEM_PROMPT + repairPrompt,
-          600,
+          350 * group.length + 100,
           () =>
             explainer.complete({
               system: EXPLAINER_SYSTEM_PROMPT,
               messages: [{ role: "user", content: repairPrompt }],
-              maxTokens: 1024,
+              maxTokens: Math.min(4096, 600 * group.length + 400),
               temperature: 0,
               jsonMode: true,
             }),
         );
-        return extractJsonFromText<{ what_text?: string; citations?: Citation[] }>(res.text);
+        const parsed = extractJsonFromText<{ hunks?: RepairItem[] } & RepairItem>(res.text);
+        const byId = new Map<string, RepairItem>();
+        for (const item of parsed.hunks ?? []) {
+          if (item?.id) byId.set(item.id, item);
+        }
+        // Tolerate the single-object shape for one-hunk repairs
+        if (byId.size === 0 && group.length === 1 && parsed.what_text) {
+          byId.set(group[0]!.hunk.id, parsed);
+        }
+        return byId;
       } catch (err) {
         if (err instanceof BudgetExceededError) repairBudgetHit = true;
         throw err;
@@ -633,8 +677,18 @@ Return JSON: {"what_text": "...", "citations": [{"path": "${broken.hunk.path}", 
     },
   );
 
+  const repairResults = repairGroups.flatMap((group, gi) => {
+    const groupResult = repairGroupResults[gi]!;
+    return group.map((broken) =>
+      groupResult.ok
+        ? ({ ok: true, value: groupResult.value.get(broken.hunk.id) ?? {} } as const)
+        : ({ ok: false, error: groupResult.error } as const),
+    );
+  });
+  const repairTargets = repairGroups.flat();
+
   repairResults.forEach((result, i) => {
-    const broken = invalidForRepair[i]!;
+    const broken = repairTargets[i]!;
     let repaired = false;
     if (result.ok && result.value.what_text && result.value.citations) {
       broken.hunk.what = {
@@ -679,28 +733,19 @@ Return JSON: {"what_text": "...", "citations": [{"path": "${broken.hunk.path}", 
     }
   });
 
-  // Save validly explained hunks (with their group) to the disk cache
-  if (cache) {
-    for (const h of uncachedTargets) {
-      if (h.status === "explained" && h.what?.citations_valid) {
-        cache.set({
-          cache_key: cacheKeyFor(h),
-          hunk_id: h.id,
-          saved_at: new Date().toISOString(),
-          status: h.status,
-          what: h.what,
-          why: h.why,
-          explainer_meta: h.explainer_meta,
-          group: groupOfHunk.get(h.id),
-        });
-      }
-    }
-  }
+  // Hunks whose explanation is worth caching (snapshot before the judge may demote them)
+  const cacheable = new Set(
+    uncachedTargets
+      .filter((h) => h.status === "explained" && h.what?.citations_valid)
+      .map((h) => h.id),
+  );
+  const freshJudge = new Map<string, JudgeVerdict>();
 
   // ---- Stage C: optional cold-start semantic grounding judge (concurrent) ----
   if (judgeClient) {
     const explainedTargets = ledger.hunks.filter(
-      (h) => h.status === "explained" && h.what?.citations_valid,
+      (h) =>
+        h.status === "explained" && h.what?.citations_valid && !judgedFromCache.has(h.id),
     );
     let judgeBudgetHit = false;
     const judgeResults = await mapWithConcurrency(
@@ -754,7 +799,37 @@ ${h.patch}`;
       if (result.value.verdict === "judge_failed") {
         h.status = "unexplained";
       }
+      if (result.value.verdict) {
+        freshJudge.set(h.id, {
+          model: judgeClient.model,
+          verdict: result.value.verdict,
+          note: result.value.note,
+        });
+      }
     });
+  }
+
+  // Persist new explanations and new judge verdicts so repeat runs skip both calls
+  if (cache) {
+    for (const h of targets) {
+      const prior = cachedEntries.get(h.id);
+      const judge = freshJudge.get(h.id);
+      if (!cacheable.has(h.id) && !(prior && judge)) continue;
+      cache.set({
+        cache_key: cacheKeyFor(h),
+        hunk_id: h.id,
+        saved_at: new Date().toISOString(),
+        // Stored pre-judge; a stored judge_failed verdict re-demotes on load
+        status: "explained",
+        what: h.what,
+        why: h.why,
+        explainer_meta: { ...h.explainer_meta!, cached: false },
+        audit: prior?.audit,
+        group: groupOfHunk.get(h.id) ?? prior?.group,
+        judge: judge ?? prior?.judge,
+      });
+    }
+    cache.prune();
   }
 
   // Reconcile group assignments so EVERY hunk appears in exactly one group.
